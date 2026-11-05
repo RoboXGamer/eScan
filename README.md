@@ -12,6 +12,8 @@ uv run "C:\Users\A5IN\escan\main.py"
 
 `uv` reads the inline PEP 723 dependencies (`PyQt6`, `requests`, `zeroconf`, `Pillow`, `PyMuPDF`) and installs them automatically.
 
+To build the Windows executable, install `uv` and run `./build.ps1` in PowerShell. The executable is written to `dist/eScan.exe`; build output is not tracked by Git.
+
 ## Usage
 
 1. The app discovers scanners on the LAN via mDNS (`_uscan._tcp`).
