@@ -10,8 +10,8 @@ const heap = win.heap;
 const wide = win.wide;
 const A = std.mem.Allocator;
 
-const app_title = "eScan 0.1.0-alpha.1 — eSCL Scanner";
-const version = "0.1.0-alpha.1";
+const app_title = "eScan 0.1.0-alpha.2 — eSCL Scanner";
+const version = "0.1.0-alpha.2";
 
 const untitled = "Choose a scanner";
 const complete_message = c.WM_APP + 3;
