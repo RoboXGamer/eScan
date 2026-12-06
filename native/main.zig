@@ -4,35 +4,98 @@ const escl = @import("escl.zig");
 const image = @import("image.zig");
 const pdf = @import("pdf.zig");
 const discovery = @import("discovery.zig");
+const ui = @import("ui.zig");
 const c = win.c;
 const heap = win.heap;
 const wide = win.wide;
 const A = std.mem.Allocator;
 
-const Id = enum(u16) {
-    scanner = 100,
-    address,
-    add,
-    refresh,
-    info,
-    details,
-    retry,
+const app_title = "eScan 0.1.0-alpha.1 — eSCL Scanner";
+const version = "0.1.0-alpha.1";
+
+const untitled = "Choose a scanner";
+const complete_message = c.WM_APP + 3;
+const progress_message = c.WM_APP + 4;
+const partial_message = c.WM_APP + 5;
+const automation_message = c.WM_APP + 20;
+const wm_copydata = 0x004a;
+const wm_dpichanged = 0x02e0;
+const wm_mouseleave = 0x02a3;
+
+const Color = struct {
+    const background: u32 = 0xff0d1a33;
+    const header: u32 = 0xff14233d;
+    const sidebar: u32 = 0xff16253f;
+    const line: u32 = 0xff293a56;
+    const green: u32 = 0xffcff3a4;
+    const text: u32 = 0xfff5f7fb;
+    const muted: u32 = 0xff9daec4;
+    const field: u32 = 0xff22324c;
+    const field_border: u32 = 0xff53617a;
+    const field_hover: u32 = 0xffa7bad1;
+    const field_focus: u32 = 0xffb7e88c;
+    const button_hover: u32 = 0xff30435f;
+    const disabled_text: u32 = 0xff758399;
+    const disabled: u32 = 0xff1b2940;
+    const disabled_border: u32 = 0xff34445a;
+    const primary: u32 = 0xffcdf3a1;
+    const primary_hover: u32 = 0xffdcffb5;
+    const primary_text: u32 = 0xff102039;
+    const primary_disabled: u32 = 0xff526b54;
+    const primary_disabled_text: u32 = 0xffa2b3a3;
+    const ghost: u32 = 0xffa5b4c8;
+    const progress: u32 = 0xff30415b;
+    const list: u32 = 0xff101f38;
+    const list_border: u32 = 0xff34445d;
+    const selected: u32 = 0xff304660;
+    const card_hover: u32 = 0xff3a5068;
+    const scan: u32 = 0xff8caeff;
+    const status: u32 = 0xff30425d;
+    const status_border: u32 = 0xff526580;
+    const chevron: u32 = 0xffb6c8dd;
+    const info: u32 = 0xff101f38;
+};
+
+const Job = enum { capabilities, scan, save };
+const Output = enum { pdf, png, jpeg };
+const Overlay = enum { none, scanners, info };
+
+const Kind = enum {
+    none,
+    scanner,
     area,
     color,
     dpi,
     scan,
-    add_page,
     save,
+    add_page,
+    new_doc,
     previous,
     next,
+    dialog_close,
+    dialog_add,
+    dialog_refresh,
+    dialog_retry,
+    dialog_info,
+    dialog_details,
+    dialog_input,
+    dialog_card,
+    drop_item,
+    info_close,
 };
-const Job = enum { capabilities, scan, save };
-const Output = enum { pdf, png, jpeg };
-const complete_message = c.WM_APP + 3;
-const progress_message = c.WM_APP + 4;
-const partial_message = c.WM_APP + 5;
-// For child windows the hMenu argument carries an integer control ID.
-extern "user32" fn CreateWindowExW(u32, [*:0]const u16, [*:0]const u16, u32, i32, i32, i32, i32, c.HWND, usize, c.HINSTANCE, ?*anyopaque) callconv(.winapi) c.HWND;
+
+const Target = struct {
+    kind: Kind = .none,
+    index: usize = 0,
+
+    fn is(self: Target, kind: Kind) bool {
+        return self.kind == kind;
+    }
+};
+
+fn same(a: Target, b: Target) bool {
+    return a.kind == b.kind and a.index == b.index;
+}
 
 const Scanner = struct {
     name: []const u8,
@@ -46,6 +109,7 @@ const Scanner = struct {
         heap.free(self.host);
     }
 };
+
 const Page = struct {
     data: []const u8,
     preview: image.Image,
@@ -58,7 +122,9 @@ const Page = struct {
         heap.free(self.data);
     }
 };
+
 const Partial = struct { preview: image.Image, edge: f32 };
+
 const Task = struct {
     arena: std.heap.ArenaAllocator = .init(heap),
     job: Job,
@@ -93,17 +159,42 @@ const Task = struct {
 
 var window: c.HWND = null;
 var instance: c.HINSTANCE = null;
-var controls: [@backingInt(Id.next) - @backingInt(Id.scanner) + 1]c.HWND = @splat(null);
-var heading: c.HWND = null;
-var settings_label: c.HWND = null;
-var status_label: c.HWND = null;
-var page_label: c.HWND = null;
-var bar: c.HWND = null;
-var canvas: c.RECT = std.mem.zeroes(c.RECT);
+var dpi_scale: f32 = 1;
+var client_width: i32 = 1080;
+var client_height: i32 = 720;
+var hover: Target = .{};
+var pressed: Target = .{};
+var tracking_mouse = false;
+var open_dropdown: ?Kind = null;
+var dropdown_hover: usize = 0;
+var overlay: Overlay = .none;
+var overlay_scroll: f32 = 0;
+var info_scroll: f32 = 0;
+var info_max_scroll: f32 = 0;
+var info_title_buf: [64]u8 = undefined;
+var info_title_len: usize = 0;
+var info: std.ArrayList(u8) = .empty;
+var manual: [2048]u8 = undefined;
+var manual_len: usize = 0;
+var manual_focus = false;
+var manual_caret: usize = 0;
+var manual_high_surrogate: u16 = 0;
+var toast: [512]u8 = undefined;
+var toast_len: usize = 0;
+var toast_until: u64 = 0;
+var reveal: f32 = 1;
+var phase: f32 = 0;
+
 var scanners: std.ArrayList(Scanner) = .empty;
 var selected: ?usize = null;
 var areas: [5]escl.Area = undefined;
+var area_labels: [5][]const u8 = undefined;
+var area_count: usize = 0;
 var modes: [3]escl.Mode = undefined;
+var mode_count: usize = 0;
+var selected_area: usize = 0;
+var selected_mode: usize = 0;
+var selected_dpi: usize = 0;
 var caps_task: ?*Task = null;
 var capability_generation: usize = 0;
 var loading = false;
@@ -115,93 +206,59 @@ var saved = true;
 var log: win.Bytes = .empty;
 var partial: ?*Partial = null;
 var scan_area: escl.Area = .{ .width = 2481, .height = 3508 };
-var font: c.HFONT = null;
-var title_font: c.HFONT = null;
-var selected_dpi: u32 = 300;
 
-fn ctrl(id: Id) c.HWND {
-    return controls[@backingInt(id) - @backingInt(Id.scanner)];
+extern "user32" fn GetDpiForWindow(c.HWND) u32;
+extern "user32" fn GetDpiForSystem() u32;
+extern "user32" fn AdjustWindowRectExForDpi(*c.RECT, u32, c.BOOL, u32, u32) c.BOOL;
+extern "user32" fn SetProcessDPIAware() callconv(.winapi) c.BOOL;
+extern "shcore" fn SetProcessDpiAwareness(i32) callconv(.winapi) c.HRESULT;
+extern "user32" fn ScreenToClient(c.HWND, *c.POINT) callconv(.winapi) c.BOOL;
+extern "user32" fn GetCursorPos(*c.POINT) callconv(.winapi) c.BOOL;
+
+const CopyData = extern struct {
+    data: usize,
+    count: u32,
+    pointer: [*]u8,
+};
+
+fn px(value: f32) f32 {
+    return value * dpi_scale;
 }
 
-fn addControl(class: [:0]const u16, caption: [:0]const u16, style: u32, id: ?Id) c.HWND {
-    const control = CreateWindowExW(0, class.ptr, caption.ptr, @as(u32, c.WS_CHILD | c.WS_VISIBLE) | style, 0, 0, 0, 0, window, if (id) |key| @backingInt(key) else 0, instance, null);
-    if (id) |key| controls[@backingInt(key) - @backingInt(Id.scanner)] = control;
-    _ = c.SendMessageW(control, c.WM_SETFONT, @intFromPtr(font), 0);
-    return control;
+fn rect(x: f32, y: f32, width: f32, height: f32) ui.Rect {
+    return .{ .x = x, .y = y, .w = width, .h = height };
 }
 
-fn createControls() void {
-    font = c.CreateFontW(-16, 0, 0, 0, c.FW_NORMAL, 0, 0, 0, c.DEFAULT_CHARSET, 0, 0, c.CLEARTYPE_QUALITY, 0, wide("Segoe UI"));
-    title_font = c.CreateFontW(-25, 0, 0, 0, c.FW_SEMIBOLD, 0, 0, 0, c.DEFAULT_CHARSET, 0, 0, c.CLEARTYPE_QUALITY, 0, wide("Segoe UI"));
-    heading = addControl(wide("STATIC"), wide("eScan"), 0, null);
-    _ = c.SendMessageW(heading, c.WM_SETFONT, @intFromPtr(title_font), 0);
-    const dropdown = c.CBS_DROPDOWNLIST | c.WS_TABSTOP | c.WS_VSCROLL;
-    _ = addControl(wide("COMBOBOX"), wide(""), dropdown, .scanner);
-    const address = addControl(wide("EDIT"), wide(""), c.WS_BORDER | c.WS_TABSTOP | c.ES_AUTOHSCROLL, .address);
-    _ = c.SendMessageW(address, c.EM_SETCUEBANNER, 1, @bitCast(@intFromPtr(wide("Scanner IP address or URL"))));
-    _ = c.SendMessageW(address, c.EM_LIMITTEXT, 2048, 0);
-    const buttons = .{
-        .{ Id.add, "Add" },   .{ Id.refresh, "Refresh" },     .{ Id.info, "Info" }, .{ Id.details, "Details" }, .{ Id.retry, "Retry settings" },
-        .{ Id.scan, "Scan" }, .{ Id.add_page, "+ Add page" }, .{ Id.save, "Save" }, .{ Id.previous, "<" },      .{ Id.next, ">" },
-    };
-    inline for (buttons) |button| {
-        _ = addControl(wide("BUTTON"), wide(button[1]), c.WS_TABSTOP | c.BS_PUSHBUTTON, button[0]);
-    }
-    settings_label = addControl(wide("STATIC"), wide("Scan area, output and resolution"), 0, null);
-    for ([_]Id{ .area, .color, .dpi }) |id| _ = addControl(wide("COMBOBOX"), wide(""), dropdown, id);
-    status_label = addControl(wide("STATIC"), wide("Looking for scanners..."), c.SS_ENDELLIPSIS, null);
-    page_label = addControl(wide("STATIC"), wide(""), c.SS_CENTER, null);
-    bar = addControl(wide("msctls_progress32"), wide(""), c.PBS_MARQUEE, null);
-    sync();
+fn invalidate() void {
+    _ = c.InvalidateRect(window, null, 0);
 }
 
-fn move(control: c.HWND, x: i32, y: i32, width: i32, height: i32) void {
-    _ = c.MoveWindow(control, x, y, width, height, 1);
+fn selectedName() []const u8 {
+    if (selected) |index| return scanners.items[index].name;
+    return untitled;
 }
 
-fn layout(width: i32, height: i32) void {
-    const panel = @min(300, @divTrunc(width * 2, 5));
-    const left: i32 = 18;
-    const inside = panel - 2 * left;
-    const canvas_x = panel + 8;
-    move(heading, left, 14, inside, 36);
-    move(ctrl(.scanner), left, 62, inside, 270);
-    move(ctrl(.address), left, 102, inside - 62, 28);
-    move(ctrl(.add), left + inside - 56, 102, 56, 28);
-    const action = @divTrunc(inside - 12, 3);
-    move(ctrl(.refresh), left, 138, action, 28);
-    move(ctrl(.info), left + action + 6, 138, action, 28);
-    move(ctrl(.details), left + 2 * (action + 6), 138, inside - 2 * (action + 6), 28);
-    move(ctrl(.retry), left, 172, inside, 25);
-    move(settings_label, left, 222, inside, 24);
-    move(ctrl(.area), left, 248, inside, 220);
-    move(ctrl(.color), left, 286, @divTrunc(inside * 3, 5), 200);
-    move(ctrl(.dpi), left + @divTrunc(inside * 3, 5) + 6, 286, inside - @divTrunc(inside * 3, 5) - 6, 200);
-    move(ctrl(.scan), left, 338, inside, 34);
-    move(ctrl(.add_page), left, 380, @divTrunc(inside, 2) - 3, 34);
-    move(ctrl(.save), left + @divTrunc(inside, 2) + 3, 380, inside - @divTrunc(inside, 2) - 3, 34);
-    move(status_label, canvas_x, 20, @max(0, width - canvas_x - left), 25);
-    move(bar, canvas_x, height - 44, @max(0, width - canvas_x - left), 5);
-    const center = @divTrunc(canvas_x + width - left, 2);
-    move(ctrl(.previous), center - 80, height - 34, 35, 25);
-    move(page_label, center - 40, height - 31, 80, 23);
-    move(ctrl(.next), center + 45, height - 34, 35, 25);
-    canvas = .{ .left = canvas_x, .top = 54, .right = @max(canvas_x, width - left), .bottom = @max(54, height - 48) };
-    _ = c.InvalidateRect(window, null, 1);
+fn dpiItems() []const u32 {
+    if (mode_count == 0) return &.{};
+    if (caps_task) |task| return task.caps.resolutions[@backingInt(modes[selected_mode])].items;
+    return &.{};
 }
 
-fn enable(id: Id, enabled: bool) void {
-    _ = c.EnableWindow(ctrl(id), @intFromBool(enabled));
+fn canScan() bool {
+    return busy == null and caps_task != null and mode_count > 0 and dpiItems().len > 0;
 }
 
-fn text(control: c.HWND, value: []const u8) void {
-    const value_wide = win.utf16(heap, value) catch return;
-    defer heap.free(value_wide);
-    _ = c.SetWindowTextW(control, value_wide.ptr);
+fn setToast(value: []const u8, auto_hide: bool) void {
+    const count = @min(value.len, toast.len);
+    @memcpy(toast[0..count], value[0..count]);
+    toast_len = count;
+    toast_until = if (auto_hide) c.GetTickCount64() + 5000 else 0;
+    ensureTimer();
+    invalidate();
 }
 
-fn status(value: []const u8) void {
-    text(status_label, value);
+fn setReady(value: []const u8) void {
+    setToast(value, true);
 }
 
 fn record(value: []const u8) void {
@@ -216,136 +273,319 @@ fn message(title: [:0]const u16, value: []const u8, flags: u32) c_int {
     return c.MessageBoxW(window, caption.ptr, title.ptr, flags);
 }
 
-fn sync() void {
-    const ready = busy == null and !loading;
-    const have_document = pages.items.len != 0;
-    const can_scan = ready and caps_task != null and choice(.dpi) != null;
-    enable(.scanner, ready);
-    enable(.add, ready);
-    enable(.address, ready);
-    enable(.refresh, busy == null);
-    enable(.retry, ready and selected != null);
-    enable(.info, caps_task != null);
-    for ([_]Id{ .area, .color, .dpi, .scan }) |id| enable(id, can_scan);
-    enable(.add_page, can_scan and have_document);
-    enable(.save, busy == null and have_document);
-    enable(.previous, busy == null and page_index > 0);
-    enable(.next, busy == null and page_index + 1 < pages.items.len);
-    for ([_]c.HWND{ ctrl(.previous), page_label, ctrl(.next) }) |control| _ = c.ShowWindow(control, if (pages.items.len > 1) c.SW_SHOW else c.SW_HIDE);
-    _ = c.SetWindowTextW(ctrl(.scan), if (have_document) wide("New scan") else wide("Scan"));
-    _ = c.ShowWindow(bar, if (busy != null or loading) c.SW_SHOW else c.SW_HIDE);
-    _ = c.SendMessageW(bar, c.PBM_SETMARQUEE, @intFromBool(busy != null or loading), 35);
-    var label: [64]u8 = undefined;
-    text(page_label, std.fmt.bufPrint(&label, "{d} / {d}", .{ page_index + 1, pages.items.len }) catch "");
-    _ = c.InvalidateRect(window, &canvas, 0);
-}
-
-fn comboAdd(id: Id, name: [:0]const u16) void {
-    _ = c.SendMessageW(ctrl(id), c.CB_ADDSTRING, 0, @bitCast(@intFromPtr(name.ptr)));
-}
-
-fn comboClear(id: Id) void {
-    _ = c.SendMessageW(ctrl(id), c.CB_RESETCONTENT, 0, 0);
-}
-
-fn comboSelect(id: Id, index: usize) void {
-    _ = c.SendMessageW(ctrl(id), c.CB_SETCURSEL, index, 0);
-}
-
-fn choice(id: Id) ?usize {
-    const value = c.SendMessageW(ctrl(id), c.CB_GETCURSEL, 0, 0);
-    return if (value < 0) null else @intCast(value);
-}
-
-fn resolutions(preferred: u32) void {
-    comboClear(.dpi);
-    const caps = caps_task orelse return;
-    const mode = modes[choice(.color) orelse return];
-    const dpis = caps.caps.resolutions[@backingInt(mode)].items;
-    var index: usize = 0;
-    for (dpis, 0..) |dpi, i| {
-        var caption: [26]u8 = undefined;
-        const label = std.fmt.bufPrint(&caption, "{d} dpi", .{dpi}) catch continue;
-        const name = win.utf16(heap, label) catch continue;
-        defer heap.free(name);
-        comboAdd(.dpi, name);
-        if (dpi == preferred or (dpi == 300 and dpis[index] != preferred)) index = i;
-    }
-    if (dpis.len > 0) {
-        comboSelect(.dpi, index);
-        selected_dpi = dpis[index];
+fn ensureTimer() void {
+    const active = busy != null or reveal < 1 or manual_focus or toast_until != 0;
+    if (active) {
+        _ = c.SetTimer(window, 1, 16, null);
+    } else {
+        _ = c.KillTimer(window, 1);
     }
 }
 
-fn settings(caps: escl.Capabilities) void {
-    comboClear(.area);
-    comboClear(.color);
-    areas[0] = caps.area;
-    comboAdd(.area, wide("Entire scan area"));
-    var index: usize = 1;
-    const presets = .{
-        .{ 2550, 3300, "Letter (8.5 x 11 in)" },  .{ 2481, 3508, "A4 (210 x 297 mm)" },
-        .{ 1200, 1800, "4 x 6 in (10 x 15 cm)" }, .{ 1500, 2100, "5 x 7 in (13 x 18 cm)" },
+fn tick() void {
+    if (busy != null) phase = @mod(phase + 0.012, 1);
+    if (busy != .scan and reveal < 1) reveal = @min(1, reveal + 0.035);
+    if (toast_until != 0 and c.GetTickCount64() >= toast_until) {
+        toast_len = 0;
+        toast_until = 0;
+    }
+    invalidate();
+    if (busy == null and reveal >= 1 and !manual_focus and toast_until == 0) _ = c.KillTimer(window, 1);
+}
+
+const Layout = struct {
+    header: ui.Rect,
+    sidebar: ui.Rect,
+    canvas: ui.Rect,
+    title: ui.Rect,
+    scanner: ui.Rect,
+    label_area: ui.Rect,
+    area: ui.Rect,
+    label_color: ui.Rect,
+    color: ui.Rect,
+    label_dpi: ui.Rect,
+    dpi: ui.Rect,
+    progress: ui.Rect,
+    ghost: ui.Rect,
+    scan: ui.Rect,
+    save: ui.Rect,
+    plus: ui.Rect,
+    nav: ui.Rect,
+    previous: ui.Rect,
+    page_label: ui.Rect,
+    next: ui.Rect,
+    dialog: ui.Rect,
+    dialog_title: ui.Rect,
+    dialog_close: ui.Rect,
+    dialog_list: ui.Rect,
+    dialog_input: ui.Rect,
+    dialog_add: ui.Rect,
+    dialog_refresh: ui.Rect,
+    dialog_retry: ui.Rect,
+    dialog_info: ui.Rect,
+    dialog_details: ui.Rect,
+    info_panel: ui.Rect,
+    info_box: ui.Rect,
+    info_close: ui.Rect,
+    dropdown: ui.Rect,
+    page: ui.Rect,
+    item_height: f32,
+};
+
+fn makeLayout() Layout {
+    const header_height = px(49);
+    const sidebar_width = px(300);
+    const pad = px(24);
+    const content_x = @as(f32, @floatFromInt(client_width)) - sidebar_width + pad;
+    const content_width = sidebar_width - 2 * pad;
+    var result: Layout = undefined;
+    result.header = rect(0, 0, @floatFromInt(client_width), header_height);
+    result.sidebar = rect(@as(f32, @floatFromInt(client_width)) - sidebar_width, header_height, sidebar_width, @as(f32, @floatFromInt(client_height)) - header_height);
+    result.canvas = rect(px(8), header_height + px(6), @as(f32, @floatFromInt(client_width)) - sidebar_width - px(16), @as(f32, @floatFromInt(client_height)) - header_height - px(12));
+    result.title = rect(px(18), 0, px(70), header_height);
+    const name = selectedName();
+    const want = px(7.2) * @as(f32, @floatFromInt(name.len)) + px(52);
+    const available = @max(px(80), @as(f32, @floatFromInt(client_width)) - sidebar_width - px(150));
+    result.scanner = rect(px(18 + 70 + 20), @divTrunc(header_height - px(32), 2), @min(want, available), px(32));
+
+    var y = header_height + px(28);
+    result.label_area = rect(content_x, y, content_width, px(20));
+    y += px(30);
+    result.area = rect(content_x, y, content_width, px(42));
+    y += px(42 + 26);
+    result.label_color = rect(content_x, y, content_width, px(20));
+    y += px(30);
+    result.color = rect(content_x, y, content_width, px(42));
+    y += px(42 + 26);
+    result.label_dpi = rect(content_x, y, content_width, px(20));
+    y += px(30);
+    result.dpi = rect(content_x, y, content_width, px(42));
+
+    const bottom = @as(f32, @floatFromInt(client_height)) - px(24);
+    const height = px(48);
+    const has_document = pages.items.len > 0;
+    result.ghost = .{};
+    result.scan = .{};
+    result.save = .{};
+    result.plus = .{};
+    if (has_document) {
+        result.save = rect(content_x, bottom - height, content_width - px(60), height);
+        result.plus = rect(content_x + content_width - px(50), bottom - height, px(50), height);
+        result.ghost = rect(content_x, bottom - height - px(40), content_width, px(30));
+    } else {
+        result.scan = rect(content_x, bottom - height, content_width, height);
+    }
+    result.progress = rect(content_x, (if (has_document) result.ghost.y else result.scan.y) - px(15), content_width, px(5));
+
+    const nav_height = px(38);
+    result.canvas.h = @max(px(60), result.canvas.h - nav_height);
+    result.nav = rect(result.canvas.x, result.canvas.bottom(), result.canvas.w, nav_height);
+    const center = result.canvas.x + result.canvas.w / 2;
+    result.previous = rect(center - px(84), result.nav.y + px(5), px(36), px(28));
+    result.page_label = rect(center - px(45), result.nav.y + px(5), px(90), px(28));
+    result.next = rect(center + px(48), result.nav.y + px(5), px(36), px(28));
+
+    const page_ratio = pageAspect();
+    const max_width = @max(px(1), result.canvas.w - px(16));
+    const max_height = @max(px(1), result.canvas.h - px(16));
+    var page_width = @min(max_width, max_height * page_ratio);
+    var page_height = page_width / page_ratio;
+    if (page_height > max_height) {
+        page_height = max_height;
+        page_width = page_height * page_ratio;
+    }
+    result.page = rect(result.canvas.x + (result.canvas.w - page_width) / 2, result.canvas.y + (result.canvas.h - page_height) / 2, page_width, page_height);
+
+    const panel_width = @min(px(480), @as(f32, @floatFromInt(client_width)) - px(40));
+    const panel_height = @min(px(480), @as(f32, @floatFromInt(client_height)) - px(40));
+    result.dialog = rect((@as(f32, @floatFromInt(client_width)) - panel_width) / 2, (@as(f32, @floatFromInt(client_height)) - panel_height) / 2, panel_width, panel_height);
+    const dialog_pad = px(20);
+    result.dialog_title = rect(result.dialog.x + dialog_pad, result.dialog.y + px(14), result.dialog.w - 2 * dialog_pad - px(30), px(28));
+    result.dialog_close = rect(result.dialog.right() - dialog_pad - px(24), result.dialog.y + px(14), px(24), px(24));
+    result.dialog_list = rect(result.dialog.x + dialog_pad, result.dialog.y + px(94), result.dialog.w - 2 * dialog_pad, @max(px(60), result.dialog.h - px(94 + 20 + 42 + 10 + 32 + 20)));
+    result.dialog_input = rect(result.dialog.x + dialog_pad, result.dialog_list.bottom() + px(10), result.dialog.w - 2 * dialog_pad - px(72), px(42));
+    result.dialog_add = rect(result.dialog_input.right() + px(8), result.dialog_input.y, px(64), px(42));
+    const action_y = result.dialog.bottom() - px(20 + 32);
+    const action_width = (result.dialog.w - 2 * dialog_pad - px(24)) / 4;
+    result.dialog_refresh = rect(result.dialog.x + dialog_pad, action_y, action_width, px(32));
+    result.dialog_retry = rect(result.dialog_refresh.right() + px(8), action_y, action_width, px(32));
+    result.dialog_info = rect(result.dialog_retry.right() + px(8), action_y, action_width, px(32));
+    result.dialog_details = rect(result.dialog_info.right() + px(8), action_y, action_width, px(32));
+
+    result.info_panel = rect((@as(f32, @floatFromInt(client_width)) - @min(px(720), @as(f32, @floatFromInt(client_width)) - px(60))) / 2, (@as(f32, @floatFromInt(client_height)) - @min(px(520), @as(f32, @floatFromInt(client_height)) - px(60))) / 2, @min(px(720), @as(f32, @floatFromInt(client_width)) - px(60)), @min(px(520), @as(f32, @floatFromInt(client_height)) - px(60)));
+    result.info_box = rect(result.info_panel.x + px(20), result.info_panel.y + px(60), result.info_panel.w - px(40), result.info_panel.h - px(60 + 20 + 36 + 16));
+    result.info_close = rect(result.info_panel.right() - px(20 + 90), result.info_panel.bottom() - px(20 + 34), px(90), px(34));
+
+    result.dropdown = .{};
+    result.item_height = px(34);
+    if (open_dropdown) |kind| {
+        const combo = switch (kind) {
+            .area => result.area,
+            .color => result.color,
+            .dpi => result.dpi,
+            else => result.area,
+        };
+        const count = dropdownCount(kind);
+        const panel = rect(combo.x, combo.bottom() + px(4), combo.w, @as(f32, @floatFromInt(count)) * px(34) + px(8));
+        var placed = panel;
+        if (placed.bottom() > @as(f32, @floatFromInt(client_height)) - px(6)) {
+            placed.y = combo.y - placed.h - px(4);
+        }
+        result.dropdown = placed;
+    }
+    return result;
+}
+
+fn pageAspect() f32 {
+    if (busy != .scan and pages.items.len > 0 and partial == null) {
+        const preview = pages.items[page_index].preview;
+        if (preview.height > 0) return @as(f32, @floatFromInt(preview.width)) / @as(f32, @floatFromInt(preview.height));
+    }
+    return @as(f32, @floatFromInt(scan_area.width)) / @as(f32, @floatFromInt(scan_area.height));
+}
+
+fn dropdownCount(kind: Kind) usize {
+    return switch (kind) {
+        .area => area_count,
+        .color => mode_count,
+        .dpi => dpiItems().len,
+        else => 0,
     };
-    inline for (presets) |preset| {
-        if (preset[0] <= caps.area.width and preset[1] <= caps.area.height) {
-            areas[index] = .{ .width = preset[0], .height = preset[1] };
-            comboAdd(.area, wide(preset[2]));
-            index += 1;
+}
+
+fn dropdownLabel(kind: Kind, index: usize, buffer: []u8) []const u8 {
+    return switch (kind) {
+        .area => if (index < area_count) area_labels[index] else "",
+        .color => if (index < mode_count) modeLabel(modes[index]) else "",
+        .dpi => if (index < dpiItems().len) std.fmt.bufPrint(buffer, "{d} dpi", .{dpiItems()[index]}) catch "" else "",
+        else => "",
+    };
+}
+
+fn modeLabel(mode: escl.Mode) []const u8 {
+    return switch (mode) {
+        .RGB24 => "Color",
+        .Grayscale8 => "Grayscale",
+        .BlackAndWhite1 => "Black and white",
+    };
+}
+
+fn comboValue(kind: Kind, buffer: []u8) []const u8 {
+    return switch (kind) {
+        .area => if (selected_area < area_count) area_labels[selected_area] else "",
+        .color => if (selected_mode < mode_count) modeLabel(modes[selected_mode]) else "",
+        .dpi => if (selected_dpi < dpiItems().len) std.fmt.bufPrint(buffer, "{d} dpi", .{dpiItems()[selected_dpi]}) catch "" else "",
+        else => "",
+    };
+}
+
+fn targetAt(point: c.POINT) Target {
+    const x: f32 = @floatFromInt(point.x);
+    const y: f32 = @floatFromInt(point.y);
+    const layout = makeLayout();
+    if (overlay == .scanners) {
+        if (layout.dialog_close.contains(x, y)) return .{ .kind = .dialog_close };
+        if (layout.dialog_input.contains(x, y)) return .{ .kind = .dialog_input };
+        if (layout.dialog_add.contains(x, y)) return .{ .kind = .dialog_add };
+        if (layout.dialog_refresh.contains(x, y)) return .{ .kind = .dialog_refresh };
+        if (layout.dialog_retry.contains(x, y)) return .{ .kind = .dialog_retry };
+        if (layout.dialog_info.contains(x, y)) return .{ .kind = .dialog_info };
+        if (layout.dialog_details.contains(x, y)) return .{ .kind = .dialog_details };
+        for (scanners.items, 0..) |_, index| {
+            const card = cardRect(layout, index);
+            if (card.contains(x, y)) return .{ .kind = .dialog_card, .index = index };
+        }
+        return .{};
+    }
+    if (overlay == .info) {
+        if (layout.info_close.contains(x, y)) return .{ .kind = .info_close };
+        return .{};
+    }
+    if (open_dropdown) |kind| {
+        const combo = switch (kind) {
+            .area => layout.area,
+            .color => layout.color,
+            .dpi => layout.dpi,
+            else => layout.area,
+        };
+        if (combo.contains(x, y)) return .{ .kind = kind };
+        for (0..dropdownCount(kind)) |index| {
+            const item = dropdownItemRect(layout, index);
+            if (item.contains(x, y)) return .{ .kind = .drop_item, .index = index };
         }
     }
-    comboSelect(.area, 0);
-    index = 0;
-    for (std.meta.tags(escl.Mode)) |mode| {
-        if (caps.resolutions[@backingInt(mode)].items.len == 0) continue;
-        modes[index] = mode;
-        index += 1;
-        comboAdd(.color, mode.label());
+    if (layout.scanner.contains(x, y)) return .{ .kind = .scanner };
+    if (layout.area.contains(x, y)) return .{ .kind = .area };
+    if (layout.color.contains(x, y)) return .{ .kind = .color };
+    if (layout.dpi.contains(x, y)) return .{ .kind = .dpi };
+    if (pages.items.len > 0) {
+        if (layout.ghost.contains(x, y)) return .{ .kind = .new_doc };
+        if (layout.save.contains(x, y)) return .{ .kind = .save };
+        if (layout.plus.contains(x, y)) return .{ .kind = .add_page };
+    } else if (layout.scan.contains(x, y)) {
+        return .{ .kind = .scan };
     }
-    comboSelect(.color, 0);
-    resolutions(300);
-}
-
-fn launch(task: *Task) !void {
-    const thread = c.CreateThread(null, 0, worker, task, 0, null) orelse return error.CannotStartWorker;
-    _ = c.CloseHandle(thread);
-}
-
-fn loadCaps(index: usize) !void {
-    const task = try Task.create(.capabilities);
-    errdefer task.destroy();
-    const a = task.arena.allocator();
-    task.name = try a.dupe(u8, scanners.items[index].name);
-    task.url = try escl.Url.parseUrl(a, scanners.items[index].address);
-    capability_generation += 1;
-    task.generation = capability_generation;
-    try launch(task);
-    selected = index;
-    comboSelect(.scanner, index);
-    loading = true;
-    status("Loading scanner settings...");
-    sync();
-}
-
-fn updateScannerList() void {
-    comboClear(.scanner);
-    for (scanners.items) |scanner| {
-        const name = win.utf16(heap, scanner.name) catch continue;
-        defer heap.free(name);
-        comboAdd(.scanner, name);
+    if (pages.items.len > 1) {
+        if (layout.previous.contains(x, y)) return .{ .kind = .previous };
+        if (layout.next.contains(x, y)) return .{ .kind = .next };
     }
-    if (selected) |index| comboSelect(.scanner, index);
+    return .{};
 }
 
-fn addScanner(name: []const u8, address: []const u8, manual: bool) !void {
+fn cardRect(layout: Layout, index: usize) ui.Rect {
+    return rect(layout.dialog_list.x + px(4), layout.dialog_list.y + px(4) - overlay_scroll + @as(f32, @floatFromInt(index)) * px(62), layout.dialog_list.w - px(8), px(58));
+}
+
+fn dropdownItemRect(layout: Layout, index: usize) ui.Rect {
+    return rect(layout.dropdown.x + px(4), layout.dropdown.y + px(4) + @as(f32, @floatFromInt(index)) * px(34), layout.dropdown.w - px(8), px(34));
+}
+
+fn isClickable(target: Target) bool {
+    return target.kind != .none;
+}
+
+fn isTextTarget(target: Target) bool {
+    return target.kind == .dialog_input;
+}
+
+fn updateCursor(target: Target) void {
+    const id: usize = if (isTextTarget(target)) 32513 else if (isClickable(target)) 32649 else 32512;
+    _ = c.SetCursor(c.LoadCursorW(null, @ptrFromInt(id)));
+}
+
+fn setHover(target: Target) void {
+    if (same(hover, target)) return;
+    hover = target;
+    updateCursor(target);
+    invalidate();
+}
+
+fn closeOverlay() void {
+    overlay = .none;
+    overlay_scroll = 0;
+    info_scroll = 0;
+    manual_focus = false;
+    invalidate();
+    ensureTimer();
+}
+
+fn openScanners() void {
+    overlay = .scanners;
+    overlay_scroll = 0;
+    manual_focus = false;
+    invalidate();
+}
+
+fn addScanner(name: []const u8, address: []const u8, manual_entry: bool) !void {
     var arena = std.heap.ArenaAllocator.init(heap);
     defer arena.deinit();
     const url = try escl.Url.parseUrl(arena.allocator(), address);
     for (scanners.items, 0..) |*scanner, index| {
         const same_host = std.ascii.eqlIgnoreCase(scanner.host, url.host);
         if (!same_host and !win.eql(u8, scanner.name, name)) continue;
-        if (manual) {
+        if (manual_entry) {
             try loadCaps(index);
+            closeOverlay();
         } else if ((scanner.secure or !url.secure) and !win.eql(u8, scanner.address, address)) {
             const copied_address = try heap.dupe(u8, address);
             errdefer heap.free(copied_address);
@@ -368,27 +608,91 @@ fn addScanner(name: []const u8, address: []const u8, manual: bool) !void {
     const copied_host = try heap.dupe(u8, url.host);
     errdefer heap.free(copied_host);
     try scanners.append(heap, .{ .name = copied_name, .address = copied_address, .host = copied_host, .secure = url.secure });
-    updateScannerList();
     record(address);
-    if (manual or selected == null) loadCaps(scanners.items.len - 1) catch |err| {
+    invalidate();
+    if (manual_entry or selected == null) loadCaps(scanners.items.len - 1) catch |err| {
         record(@errorName(err));
-        status("Could not load scanner settings");
+        setToast("Could not load scanner settings", false);
     };
+    if (manual_entry) closeOverlay();
 }
 
 fn addManual() !void {
-    var buffer: [2050]u16 = undefined;
-    _ = c.GetWindowTextW(ctrl(.address), &buffer, buffer.len);
-    const entered = try win.utf8(heap, @ptrCast(&buffer));
-    defer heap.free(entered);
-    const address = std.mem.trim(u8, entered, " \t\r\n");
+    const address = std.mem.trim(u8, manual[0..manual_len], " \t\r\n");
     if (address.len == 0) return;
     var arena = std.heap.ArenaAllocator.init(heap);
     defer arena.deinit();
-    const a = arena.allocator();
-    const url = try escl.Url.parseUrl(a, address);
-    try addScanner(try std.fmt.allocPrint(a, "Manual - {s}", .{url.host}), address, true);
-    text(ctrl(.address), "");
+    const allocator = arena.allocator();
+    const url = try escl.Url.parseUrl(allocator, address);
+    try addScanner(try std.fmt.allocPrint(allocator, "Manual — {s}", .{url.host}), address, true);
+    manual_len = 0;
+    manual_caret = 0;
+    manual_focus = false;
+    invalidate();
+}
+
+fn loadCaps(index: usize) !void {
+    const task = try Task.create(.capabilities);
+    errdefer task.destroy();
+    const allocator = task.arena.allocator();
+    task.name = try allocator.dupe(u8, scanners.items[index].name);
+    task.url = try escl.Url.parseUrl(allocator, scanners.items[index].address);
+    capability_generation += 1;
+    task.generation = capability_generation;
+    try launch(task);
+    selected = index;
+    loading = true;
+    setToast("Loading scanner settings...", false);
+}
+
+fn settings(caps: escl.Capabilities) void {
+    area_count = 0;
+    areas[0] = caps.area;
+    area_labels[0] = "Entire scan area";
+    area_count = 1;
+    const presets = .{
+        .{ 2550, 3300, "Letter (8.5 × 11 in)" },
+        .{ 2481, 3508, "A4 (210 × 297 mm)" },
+        .{ 1200, 1800, "4 × 6 in (10 × 15 cm)" },
+        .{ 1500, 2100, "5 × 7 in (13 × 18 cm)" },
+    };
+    inline for (presets) |preset| {
+        if (preset[0] <= caps.area.width and preset[1] <= caps.area.height) {
+            areas[area_count] = .{ .width = preset[0], .height = preset[1] };
+            area_labels[area_count] = preset[2];
+            area_count += 1;
+        }
+    }
+    selected_area = 0;
+    mode_count = 0;
+    for (std.meta.tags(escl.Mode)) |mode| {
+        if (caps.resolutions[@backingInt(mode)].items.len == 0) continue;
+        modes[mode_count] = mode;
+        mode_count += 1;
+    }
+    selected_mode = 0;
+    selectResolution(300);
+}
+
+fn selectResolution(preferred: u32) void {
+    if (mode_count == 0) {
+        selected_dpi = 0;
+        return;
+    }
+    const items = dpiItems();
+    selected_dpi = 0;
+    for (items, 0..) |dpi, index| {
+        if (dpi == preferred) {
+            selected_dpi = index;
+            return;
+        }
+    }
+    for (items, 0..) |dpi, index| {
+        if (dpi == 300) {
+            selected_dpi = index;
+            return;
+        }
+    }
 }
 
 fn refresh() void {
@@ -400,34 +704,45 @@ fn refresh() void {
     caps_task = null;
     for (scanners.items) |scanner| scanner.free();
     scanners.clearRetainingCapacity();
-    updateScannerList();
-    for ([_]Id{ .color, .area, .dpi }) |id| comboClear(id);
+    area_count = 0;
+    mode_count = 0;
+    selected_area = 0;
+    selected_mode = 0;
+    selected_dpi = 0;
     discovery.start(window);
-    status("Looking for scanners...");
-    sync();
+    setToast("Looking for scanners...", false);
+    invalidate();
+}
+
+fn launch(task: *Task) !void {
+    const thread = c.CreateThread(null, 0, worker, task, 0, null) orelse return error.CannotStartWorker;
+    _ = c.CloseHandle(thread);
 }
 
 fn scan(append: bool) !void {
-    if (busy != null or loading) return;
+    if (!canScan()) return;
     const caps = caps_task orelse return;
-    const color = modes[choice(.color) orelse return];
-    const index = choice(.dpi) orelse return;
-    const area = areas[choice(.area) orelse return];
-    if (!append and !saved and message(wide("Start a new document?"), "The current document has not been saved. Replace it after the new scan succeeds?", c.MB_YESNO | c.MB_DEFBUTTON2 | c.MB_ICONQUESTION) != c.IDYES) return;
+    const color = modes[selected_mode];
+    const area = areas[selected_area];
+    const dpi = dpiItems()[selected_dpi];
+    if (!append and !saved and pages.items.len > 0) {
+        if (message(wide("Start a new document?"), "The current document has not been saved. Starting a new one will replace it after the scan succeeds. Continue?", c.MB_YESNO | c.MB_DEFBUTTON2 | c.MB_ICONQUESTION) != c.IDYES) return;
+    }
     const task = try Task.create(.scan);
     errdefer task.destroy();
     task.url = caps.url;
     task.area = area;
     task.mode = color;
-    task.dpi = caps.caps.resolutions[@backingInt(color)].items[index];
-    task.append = append;
-    task.xml = try escl.settings(task.arena.allocator(), area, task.dpi, color, caps.caps);
+    task.dpi = dpi;
+    task.append = append and pages.items.len > 0;
+    task.xml = try escl.settings(task.arena.allocator(), area, dpi, color, caps.caps);
     try launch(task);
     scan_area = area;
     busy = .scan;
-    _ = c.SetTimer(window, 1, 45, null);
-    status("Starting scan...");
-    sync();
+    phase = 0;
+    reveal = 1;
+    setToast("Starting scan...", false);
+    invalidate();
 }
 
 fn save() !void {
@@ -459,8 +774,207 @@ fn save() !void {
     task.pages = pages.items;
     try launch(task);
     busy = .save;
-    status("Saving document...");
-    sync();
+    setToast("Saving document...", false);
+    invalidate();
+}
+
+fn navigate(index: isize) void {
+    if (busy != null) return;
+    if (index < 0 or index >= @as(isize, @intCast(pages.items.len))) return;
+    page_index = @intCast(index);
+    reveal = 1;
+    invalidate();
+}
+
+fn activate(target: Target) !void {
+    return switch (target.kind) {
+        .scanner => openScanners(),
+        .area, .color, .dpi => {
+            if (open_dropdown != null and open_dropdown.? == target.kind) {
+                open_dropdown = null;
+            } else {
+                open_dropdown = target.kind;
+                dropdown_hover = switch (target.kind) {
+                    .area => selected_area,
+                    .color => selected_mode,
+                    .dpi => selected_dpi,
+                    else => 0,
+                };
+            }
+            invalidate();
+        },
+        .scan, .new_doc => scan(false),
+        .add_page => scan(true),
+        .save => save(),
+        .previous => navigate(@as(isize, @intCast(page_index)) - 1),
+        .next => navigate(@as(isize, @intCast(page_index)) + 1),
+        .dialog_close, .info_close => closeOverlay(),
+        .dialog_add => try addManual(),
+        .dialog_refresh => refresh(),
+        .dialog_retry => if (selected) |index| try loadCaps(index) else {},
+        .dialog_info => showInfo(),
+        .dialog_details => showDetails(),
+        .dialog_input => {
+            manual_focus = true;
+            manual_caret = manual_len;
+            ensureTimer();
+            invalidate();
+        },
+        .dialog_card => if (target.index < scanners.items.len) {
+            const index = target.index;
+            closeOverlay();
+            try loadCaps(index);
+        } else {},
+        .drop_item => {
+            const index = target.index;
+            const kind = open_dropdown orelse return;
+            switch (kind) {
+                .area => {
+                    if (index < area_count) selected_area = index;
+                },
+                .color => {
+                    if (index < mode_count) {
+                        selected_mode = index;
+                        selectResolution(300);
+                    }
+                },
+                .dpi => {
+                    if (index < dpiItems().len) selected_dpi = index;
+                },
+                else => {},
+            }
+            open_dropdown = null;
+            invalidate();
+        },
+        else => {},
+    };
+}
+
+fn mousePoint(lparam: c.LPARAM) c.POINT {
+    const bits: usize = @bitCast(lparam);
+    return .{ .x = @as(i16, @bitCast(@as(u16, @truncate(bits)))), .y = @as(i16, @bitCast(@as(u16, @truncate(bits >> 16)))) };
+}
+
+fn onDown(point: c.POINT) void {
+    const target = targetAt(point);
+    if (open_dropdown) |kind| {
+        if (!target.is(.drop_item) and !target.is(kind)) open_dropdown = null;
+    }
+    pressed = target;
+    invalidate();
+}
+
+fn onUp(point: c.POINT) void {
+    const target = targetAt(point);
+    const was = pressed;
+    pressed = .{};
+    if (!same(was, target) or target.kind == .none) {
+        if (open_dropdown != null and !target.is(.drop_item)) open_dropdown = null;
+        invalidate();
+        return;
+    }
+    if (target.kind != .dialog_input) manual_focus = false;
+    activate(target) catch |err| {
+        if (err == error.NoCompatibleBlackAndWhiteFormat) {
+            _ = message(wide("Output unavailable"), "This scanner does not report a compatible format for black-and-white scanning at this resolution.", c.MB_ICONWARNING);
+        } else {
+            record(@errorName(err));
+            _ = message(wide("eScan"), @errorName(err), c.MB_ICONWARNING);
+        }
+    };
+    ensureTimer();
+    invalidate();
+}
+
+fn onWheel(delta: i16, point: c.POINT) void {
+    const amount = @as(f32, @floatFromInt(delta)) / 120;
+    if (overlay == .scanners) {
+        const layout = makeLayout();
+        const max = @max(0, @as(f32, @floatFromInt(scanners.items.len)) * px(62) - (layout.dialog_list.h - px(8)));
+        overlay_scroll = std.math.clamp(overlay_scroll - amount * px(62), 0, max);
+        invalidate();
+    } else if (overlay == .info) {
+        info_scroll = std.math.clamp(info_scroll - amount * px(90), 0, info_max_scroll);
+        invalidate();
+    }
+    _ = point;
+}
+
+fn appendManual(codepoint: u21) void {
+    var buffer: [4]u8 = undefined;
+    const count = std.unicode.utf8Encode(codepoint, &buffer) catch return;
+    if (manual_len + count > manual.len) return;
+    @memcpy(manual[manual_len..][0..count], buffer[0..count]);
+    manual_len += count;
+    manual_caret = manual_len;
+    invalidate();
+}
+
+fn handleChar(code: u32) void {
+    if (!manual_focus) return;
+    switch (code) {
+        8 => if (manual_caret > 0) {
+            var start = manual_caret - 1;
+            while (start > 0 and (manual[start] & 0xc0) == 0x80) start -= 1;
+            std.mem.copyForwards(u8, manual[start .. manual_len - 1], manual[manual_caret..manual_len]);
+            manual_len -= manual_caret - start;
+            manual_caret = start;
+            invalidate();
+        },
+        13 => addManual() catch {},
+        27 => {},
+        else => if (code >= 32 and code < 0xd800) {
+            manual_high_surrogate = 0;
+            appendManual(@intCast(code));
+        } else if (code >= 0xd800 and code <= 0xdbff) {
+            manual_high_surrogate = @intCast(code);
+        } else if (code >= 0xdc00 and code <= 0xdfff) {
+            if (manual_high_surrogate != 0) {
+                const point: u21 = @intCast(0x10000 + ((@as(u32, manual_high_surrogate) - 0xd800) << 10) + (code - 0xdc00));
+                manual_high_surrogate = 0;
+                appendManual(point);
+            }
+        },
+    }
+}
+
+fn pasteClipboard() void {
+    if (!manual_focus) return;
+    if (c.OpenClipboard(window) == 0) return;
+    defer _ = c.CloseClipboard();
+    const handle = c.GetClipboardData(13) orelse return;
+    const pointer = c.GlobalLock(handle) orelse return;
+    defer _ = c.GlobalUnlock(handle);
+    const value = win.utf8(heap, @ptrCast(@alignCast(pointer))) catch return;
+    defer heap.free(value);
+    const trimmed = std.mem.trim(u8, value, "\r\n");
+    const count = @min(trimmed.len, manual.len - manual_len);
+    @memcpy(manual[manual_len..][0..count], trimmed[0..count]);
+    manual_len += count;
+    manual_caret = manual_len;
+    invalidate();
+}
+
+fn showInfo() void {
+    const content = if (caps_task) |task| (if (task.xml.len > 0) task.xml else "Scanner capabilities unavailable.") else "Scanner capabilities unavailable.";
+    setInfo("Scanner info", content);
+}
+
+fn showDetails() void {
+    setInfo("Details", log.items);
+}
+
+fn setInfo(title: []const u8, content: []const u8) void {
+    const count = @min(title.len, info_title_buf.len);
+    @memcpy(info_title_buf[0..count], title[0..count]);
+    info_title_len = count;
+    info.clearRetainingCapacity();
+    info.appendSlice(heap, content) catch {};
+    overlay = .info;
+    info_scroll = 0;
+    info_max_scroll = 0;
+    manual_focus = false;
+    invalidate();
 }
 
 fn worker(context: ?*anyopaque) callconv(.winapi) u32 {
@@ -478,7 +992,7 @@ fn worker(context: ?*anyopaque) callconv(.winapi) u32 {
 }
 
 fn fetchCaps(task: *Task) !void {
-    const a = task.arena.allocator();
+    const allocator = task.arena.allocator();
     var candidates = [_]escl.Url{ task.url, task.url };
     var count: usize = 1;
     if (task.url.secure and task.url.port == 443 and win.findAsciiIgnoreCase(task.name, "hp") != null) {
@@ -489,19 +1003,19 @@ fn fetchCaps(task: *Task) !void {
     var last: anyerror = error.ScannerUnavailable;
     for (0..3) |attempt| {
         for (candidates[0..count]) |candidate| {
-            const path = try candidate.endpoint(a, "ScannerCapabilities");
-            const reply = escl.request(a, candidate, path, null, 8000, null, null) catch |err| {
+            const path = try candidate.endpoint(allocator, "ScannerCapabilities");
+            const reply = escl.request(allocator, candidate, path, null, 8000, null, null) catch |err| {
                 last = err;
                 continue;
             };
             if (reply.status == 200) {
                 task.xml = reply.data;
-                task.caps = try escl.parse(a, reply.data);
+                task.caps = try escl.parse(allocator, reply.data);
                 task.url = candidate;
                 return;
             }
             last = error.ScannerCapabilitiesHttpError;
-            task.detail = try std.fmt.allocPrint(a, "Scanner settings returned HTTP {d}", .{reply.status});
+            task.detail = try std.fmt.allocPrint(allocator, "Scanner settings returned HTTP {d}", .{reply.status});
             switch (reply.status) {
                 408, 429, 500, 502, 503, 504 => {},
                 else => return last,
@@ -541,19 +1055,19 @@ fn receivePartial(bytes: []const u8) void {
 }
 
 fn fetchScan(task: *Task) !void {
-    const a = task.arena.allocator();
-    const path = try task.url.endpoint(a, "ScanJobs");
+    const allocator = task.arena.allocator();
+    const path = try task.url.endpoint(allocator, "ScanJobs");
     var created: escl.Response = undefined;
     for (0..10) |attempt| {
-        created = try escl.request(a, task.url, path, task.xml, 30000, null, null);
+        created = try escl.request(allocator, task.url, path, task.xml, 30000, null, null);
         if (created.status == 200 or created.status == 201) break;
         if (attempt == 9 or (created.status != 409 and created.status != 503)) {
-            task.detail = try std.fmt.allocPrint(a, "Scanner rejected the scan (HTTP {d}).", .{created.status});
+            task.detail = try std.fmt.allocPrint(allocator, "Scanner rejected the scan (HTTP {d}).", .{created.status});
             return error.ScanRejected;
         }
         c.Sleep(3000);
     }
-    const path_next = try escl.documentPath(a, created.location, path);
+    const path_next = try escl.documentPath(allocator, created.location, path);
     report("Scanning...");
     for (0..90) |_| {
         var scratch = std.heap.ArenaAllocator.init(heap);
@@ -570,7 +1084,7 @@ fn fetchScan(task: *Task) !void {
         switch (next.status) {
             200, 202, 404, 409, 503 => c.Sleep(1000),
             else => {
-                task.detail = try std.fmt.allocPrint(a, "Scanner returned HTTP {d} while retrieving the page.", .{next.status});
+                task.detail = try std.fmt.allocPrint(allocator, "Scanner returned HTTP {d} while retrieving the page.", .{next.status});
                 return error.ScanTransferRejected;
             },
         }
@@ -579,13 +1093,13 @@ fn fetchScan(task: *Task) !void {
 }
 
 fn prepare(task: *Task, bytes: []const u8) !Page {
-    const a = task.arena.allocator();
+    const allocator = task.arena.allocator();
     var source = bytes;
     const is_pdf = image.isPdf(bytes);
     if (is_pdf) {
         const doc = try pdf.Document.open(bytes);
         defer doc.close();
-        source = (try doc.render(a, 0, if (task.mode == .RGB24) 150 else task.dpi)).bytes;
+        source = (try doc.render(allocator, 0, if (task.mode == .RGB24) 150 else task.dpi)).bytes;
     }
     const decoded = try image.Image.open(source);
     defer decoded.close();
@@ -597,7 +1111,7 @@ fn prepare(task: *Task, bytes: []const u8) !Page {
         if (@abs(@as(f64, @floatFromInt(decoded.width)) - desired_w) > @max(3, desired_w * 0.03) or
             @abs(@as(f64, @floatFromInt(decoded.height)) - desired_h) > @max(3, desired_h * 0.03))
         {
-            task.detail = try std.fmt.allocPrint(a, "Scanner returned {d} x {d} pixels. Expected approximately {d:.0} x {d:.0}.", .{ decoded.width, decoded.height, desired_w, desired_h });
+            task.detail = try std.fmt.allocPrint(allocator, "Scanner returned {d} x {d} pixels. Expected approximately {d:.0} x {d:.0}.", .{ decoded.width, decoded.height, desired_w, desired_h });
             return error.ScanSettingsNotApplied;
         }
         if (task.mode == .RGB24) {
@@ -615,7 +1129,7 @@ fn prepare(task: *Task, bytes: []const u8) !Page {
         .Grayscale8 => !gray_jpeg and !gray_png,
         .BlackAndWhite1 => true,
     };
-    if (needs_conversion) source = try decoded.png(a, task.mode, task.dpi);
+    if (needs_conversion) source = try decoded.png(allocator, task.mode, task.dpi);
     const output = try heap.dupe(u8, if (needs_conversion) source else bytes);
     errdefer heap.free(output);
     return .{ .data = output, .preview = try image.Image.open(source), .area = task.area, .mode = task.mode, .dpi = task.dpi };
@@ -635,35 +1149,35 @@ fn pathStem(path: []const u8) []const u8 {
     return if (dot > start) path[0..dot] else path;
 }
 
-fn outputPath(a: A, task: *Task, index: usize, count: usize) ![:0]u16 {
+fn outputPath(allocator: A, task: *Task, index: usize, count: usize) ![:0]u16 {
     const stem = pathStem(task.filename);
     const extension = task.filename[stem.len..];
     const ext = if (std.ascii.eqlIgnoreCase(extension, suffix(task.output)) or
         (task.output == .jpeg and std.ascii.eqlIgnoreCase(extension, ".jpeg"))) extension else suffix(task.output);
     const target = if (count > 1)
-        try std.fmt.allocPrint(a, "{s}-{d:0>3}{s}", .{ stem, index + 1, ext })
+        try std.fmt.allocPrint(allocator, "{s}-{d:0>3}{s}", .{ stem, index + 1, ext })
     else
-        try std.fmt.allocPrint(a, "{s}{s}", .{ stem, ext });
-    return win.utf16(a, target);
+        try std.fmt.allocPrint(allocator, "{s}{s}", .{ stem, ext });
+    return win.utf16(allocator, target);
 }
 
-const Target = struct { path: [:0]const u16, replace: bool, temp: ?[:0]const u16 = null };
+const TargetFile = struct { path: [:0]const u16, replace: bool, temp: ?[:0]const u16 = null };
 
-fn stage(a: A, target: *Target, bytes: []const u8) !void {
-    const name = try win.utf8(a, target.path.ptr);
+fn stage(allocator: A, target: *TargetFile, bytes: []const u8) !void {
+    const name = try win.utf8(allocator, target.path.ptr);
     const split = (std.mem.lastIndexOfAny(u8, name, "\\/") orelse return error.InvalidOutputPath) + 1;
-    const dir = try win.utf16(a, name[0..split]);
+    const directory = try win.utf16(allocator, name[0..split]);
     var filename: [260]u16 = undefined;
-    if (c.GetTempFileNameW(dir.ptr, wide("esc"), 0, &filename) == 0) return error.CannotCreateTemporaryOutput;
+    if (c.GetTempFileNameW(directory.ptr, wide("esc"), 0, &filename) == 0) return error.CannotCreateTemporaryOutput;
     const temp = std.mem.span(@as([*:0]const u16, @ptrCast(&filename)));
     errdefer _ = c.DeleteFileW(temp.ptr);
-    const path = try a.dupeSentinel(u16, temp, 0);
+    const path = try allocator.dupeSentinel(u16, temp, 0);
     try win.writeFile(path, bytes);
     target.temp = path;
 }
 
 fn exportDocument(task: *Task) !void {
-    const a = task.arena.allocator();
+    const allocator = task.arena.allocator();
     var page_count: usize = 0;
     if (task.output == .pdf) {
         page_count = 1;
@@ -674,10 +1188,10 @@ fn exportDocument(task: *Task) !void {
             page_count += doc.count;
         } else page_count += 1;
     }
-    const targets = try a.alloc(Target, page_count);
+    const targets = try allocator.alloc(TargetFile, page_count);
     var replacements: usize = 0;
     for (targets, 0..) |*target, index| {
-        const path = try outputPath(a, task, index, page_count);
+        const path = try outputPath(allocator, task, index, page_count);
         const replace = c.GetFileAttributesW(path.ptr) != c.INVALID_FILE_ATTRIBUTES;
         target.* = .{ .path = path, .replace = replace };
         if (replace) replacements += 1;
@@ -686,12 +1200,12 @@ fn exportDocument(task: *Task) !void {
         if (target.temp) |temp| _ = c.DeleteFileW(temp.ptr);
     };
     if (replacements > 0) {
-        const prompt = try std.fmt.allocPrint(a, "{d} output file(s) already exist. Replace them?", .{replacements});
+        const prompt = try std.fmt.allocPrint(allocator, "{d} output file(s) already exist. Replace them?", .{replacements});
         if (message(wide("Replace files?"), prompt, c.MB_YESNO | c.MB_DEFBUTTON2 | c.MB_ICONQUESTION) != c.IDYES) return error.SaveCancelled;
     }
     if (task.output == .pdf) {
         if (task.pages.len == 1 and image.isPdf(task.pages[0].data)) {
-            try stage(a, &targets[0], task.pages[0].data);
+            try stage(allocator, &targets[0], task.pages[0].data);
         } else {
             var writer = try pdf.Writer.init(heap);
             defer writer.deinit();
@@ -714,7 +1228,7 @@ fn exportDocument(task: *Task) !void {
                     try appendPdfPage(&writer, scratch.allocator(), page.data, width, height, page.dpi);
                 }
             }
-            try stage(a, &targets[0], try writer.finish());
+            try stage(allocator, &targets[0], try writer.finish());
         }
     } else {
         var index: usize = 0;
@@ -727,13 +1241,13 @@ fn exportDocument(task: *Task) !void {
                     defer scratch.deinit();
                     const local = scratch.allocator();
                     const rendered = try doc.render(local, @intCast(i), 300);
-                    try stage(a, &targets[index], try exportImage(local, rendered.bytes, task.output, page.mode, 300, false));
+                    try stage(allocator, &targets[index], try exportImage(local, rendered.bytes, task.output, page.mode, 300, false));
                     index += 1;
                 }
             } else {
                 var scratch = std.heap.ArenaAllocator.init(heap);
                 defer scratch.deinit();
-                try stage(a, &targets[index], try exportImage(scratch.allocator(), page.data, task.output, page.mode, page.dpi, true));
+                try stage(allocator, &targets[index], try exportImage(scratch.allocator(), page.data, task.output, page.mode, page.dpi, true));
                 index += 1;
             }
         }
@@ -744,30 +1258,30 @@ fn exportDocument(task: *Task) !void {
         target.temp = null;
     }
     task.detail = if (page_count == 1)
-        try std.fmt.allocPrint(a, "Saved to {s}", .{try win.utf8(a, targets[0].path.ptr)})
+        try std.fmt.allocPrint(allocator, "Saved to {s}", .{try win.utf8(allocator, targets[0].path.ptr)})
     else
-        try std.fmt.allocPrint(a, "Saved {d} images", .{page_count});
+        try std.fmt.allocPrint(allocator, "Saved {d} images", .{page_count});
 }
 
-fn appendPdfPage(writer: *pdf.Writer, a: A, bytes: []const u8, width: f32, height: f32, dpi: u32) !void {
+fn appendPdfPage(writer: *pdf.Writer, allocator: A, bytes: []const u8, width: f32, height: f32, dpi: u32) !void {
     const decoded = try image.Image.open(bytes);
     defer decoded.close();
     const jpeg = image.jpegInfo(bytes);
     const data = if (pdf.pdfPng(bytes) or (jpeg != null and (jpeg.?.components == 1 or jpeg.?.components == 3)))
         bytes
     else
-        try decoded.png(a, .RGB24, dpi);
+        try decoded.png(allocator, .RGB24, dpi);
     try writer.page(data, decoded.width, decoded.height, width, height);
 }
 
-fn exportImage(a: A, bytes: []const u8, output: Output, mode: escl.Mode, dpi: u32, allow_original: bool) ![]const u8 {
+fn exportImage(allocator: A, bytes: []const u8, output: Output, mode: escl.Mode, dpi: u32, allow_original: bool) ![]const u8 {
     if (allow_original and ((output == .jpeg and image.isJpeg(bytes)) or
         (output == .png and std.mem.startsWith(u8, bytes, image.png_signature)))) return bytes;
     const decoded = try image.Image.open(bytes);
     defer decoded.close();
     return switch (output) {
-        .jpeg => decoded.jpeg(a, dpi),
-        .png => decoded.png(a, mode, dpi),
+        .jpeg => decoded.jpeg(allocator, dpi),
+        .png => decoded.png(allocator, mode, dpi),
         .pdf => unreachable,
     };
 }
@@ -791,34 +1305,40 @@ fn complete(task: *Task) void {
         loading = false;
         settings(task.caps);
         if (task.failure) |err| {
-            status("Scanner settings unavailable. Using A4 / 300 dpi defaults.");
+            if (mode_count > 0) {
+                setToast("Scanner settings unavailable; using basic A4 / 300 dpi defaults", false);
+            } else {
+                setToast("No supported output modes reported by this scanner", false);
+            }
             record(if (task.detail.len > 0) task.detail else @errorName(err));
+        } else if (mode_count == 0) {
+            setToast("No supported output modes reported by this scanner", false);
         } else {
-            status("Scanner ready");
+            setReady("Scanner ready");
             record("Scanner settings loaded");
         }
-        sync();
+        invalidate();
         return;
     }
     defer task.destroy();
-    if (task.job == .scan) _ = c.KillTimer(window, 1);
     busy = null;
+    const start_edge = if (partial) |preview| preview.edge else 0;
     clearPartial();
     if (task.failure) |err| {
         if (err == error.SaveCancelled) {
-            status("Save cancelled");
+            setToast("Save cancelled", false);
         } else {
             const title = if (task.job == .scan) wide("Scan failed") else wide("Save failed");
-            status(if (task.job == .scan) "Scan failed" else "Save failed");
+            setToast(if (task.job == .scan) "Scan failed" else "Save failed", false);
             const explanation = if (task.detail.len > 0) task.detail else @errorName(err);
             record(explanation);
-            sync();
+            invalidate();
             _ = message(title, explanation, c.MB_ICONWARNING);
         }
     } else if (task.page) |page| {
         pages.ensureUnusedCapacity(heap, 1) catch {
-            status("Not enough memory to store the scan");
-            sync();
+            setToast("Not enough memory to store the scan", false);
+            invalidate();
             return;
         };
         if (!task.append) {
@@ -829,116 +1349,295 @@ fn complete(task: *Task) void {
         task.page = null;
         page_index = pages.items.len - 1;
         saved = false;
+        reveal = if (start_edge > 0 and start_edge < 1) start_edge else 0;
         var buffer: [90]u8 = undefined;
-        const caption = std.fmt.bufPrint(&buffer, "Page {d} ready. Save or add another page.", .{pages.items.len}) catch "Page ready";
-        status(caption);
+        const caption = if (pages.items.len > 1)
+            std.fmt.bufPrint(&buffer, "Page {d} ready — save your document or add another page", .{pages.items.len}) catch "Page ready"
+        else
+            std.fmt.bufPrint(&buffer, "Page {d} ready — save or add a page", .{pages.items.len}) catch "Page ready";
+        setReady(caption);
         record(caption);
     } else {
         saved = true;
-        status(task.detail);
+        setReady(task.detail);
         record(task.detail);
     }
     if (pending_reload) {
         pending_reload = false;
         if (selected) |index| loadCaps(index) catch |err| record(@errorName(err));
     }
-    sync();
+    ensureTimer();
+    invalidate();
+}
+
+fn drawButton(canvas: ui.Canvas, area: ui.Rect, label: []const u8, style: enum { normal, primary, ghost }, enabled: bool, active: bool) void {
+    if (style == .ghost) {
+        canvas.text(area, label, .body, if (enabled) Color.ghost else Color.disabled_text, .center, .middle);
+        return;
+    }
+    if (style == .primary) {
+        canvas.round(area, 8, if (!enabled) Color.primary_disabled else if (active) Color.primary_hover else Color.primary);
+        canvas.text(area, label, .primary, if (enabled) Color.primary_text else Color.primary_disabled_text, .center, .middle);
+        return;
+    }
+    canvas.round(area, 8, if (!enabled) Color.disabled else if (active) Color.button_hover else Color.field);
+    canvas.outline(area, 8, if (enabled) Color.field_border else Color.disabled_border, 1);
+    canvas.text(area, label, .body, if (enabled) Color.text else Color.disabled_text, .center, .middle);
+}
+
+fn drawCombo(canvas: ui.Canvas, area: ui.Rect, label: []const u8, enabled: bool, open: bool, kind: Kind) void {
+    canvas.round(area, 7, Color.field);
+    const hovered = hover.kind == kind;
+    const border = if (open) Color.field_focus else if (hovered) Color.field_hover else Color.field_border;
+    canvas.outline(area, 7, if (enabled) border else Color.disabled_border, 1);
+    const inner = area.inset(px(11), 0);
+    canvas.text(inner, label, .body, if (enabled) Color.text else Color.disabled_text, .left, .middle);
+    const x = area.right() - px(21);
+    const y = area.y + area.h / 2;
+    canvas.line(x - px(5), y - px(2), x, y + px(3), Color.chevron, 1.8);
+    canvas.line(x, y + px(3), x + px(5), y - px(2), Color.chevron, 1.8);
+}
+
+fn drawHeader(canvas: ui.Canvas, layout: Layout) void {
+    canvas.fill(layout.header, Color.header);
+    canvas.line(0, layout.header.bottom() - 1, @floatFromInt(client_width), layout.header.bottom() - 1, Color.line, 1);
+    canvas.text(rect(px(18), 0, px(80), layout.header.h), "eScan", .title, Color.green, .left, .middle);
+    canvas.round(layout.scanner, 8, if (busy == null and hover.kind == .scanner) Color.button_hover else Color.field);
+    canvas.outline(layout.scanner, 8, Color.field_border, 1);
+    canvas.text(rect(layout.scanner.x + px(11), layout.scanner.y, layout.scanner.w - px(34), layout.scanner.h), selectedName(), .body, Color.text, .left, .middle);
+    const x = layout.scanner.right() - px(21);
+    const y = layout.scanner.y + layout.scanner.h / 2 + px(1);
+    canvas.line(x - px(4), y - px(2), x, y + px(2), Color.chevron, 1.5);
+    canvas.line(x, y + px(2), x + px(4), y - px(2), Color.chevron, 1.5);
+}
+
+fn drawSidebar(canvas: ui.Canvas, layout: Layout) void {
+    canvas.fill(layout.sidebar, Color.sidebar);
+    canvas.line(layout.sidebar.x, layout.sidebar.y, layout.sidebar.x, @floatFromInt(client_height), Color.line, 1);
+    canvas.text(layout.label_area, "Scan area", .section, Color.text, .left, .middle);
+    var buffer: [40]u8 = undefined;
+    drawCombo(canvas, layout.area, comboValue(.area, &buffer), canScan(), open_dropdown != null and open_dropdown.? == .area, .area);
+    canvas.text(layout.label_color, "Output", .section, Color.text, .left, .middle);
+    drawCombo(canvas, layout.color, comboValue(.color, &buffer), canScan(), open_dropdown != null and open_dropdown.? == .color, .color);
+    canvas.text(layout.label_dpi, "Resolution", .section, Color.text, .left, .middle);
+    var dpi_buffer: [40]u8 = undefined;
+    drawCombo(canvas, layout.dpi, comboValue(.dpi, &dpi_buffer), canScan(), open_dropdown != null and open_dropdown.? == .dpi, .dpi);
+
+    if (busy == .scan) {
+        canvas.round(layout.progress, 3, Color.progress);
+        const chunk = @max(px(30), layout.progress.w * 0.28);
+        const span = layout.progress.w + chunk;
+        const x = layout.progress.x - chunk + span * phase;
+        const clip = ui.Rect{ .x = layout.progress.x, .y = layout.progress.y, .w = layout.progress.w, .h = layout.progress.h };
+        canvas.clip(clip);
+        canvas.round(rect(x, layout.progress.y, chunk, layout.progress.h), 3, Color.primary);
+        canvas.unclip();
+    }
+
+    if (pages.items.len > 0) {
+        drawButton(canvas, layout.ghost, "Start new document", .ghost, canScan(), false);
+        drawButton(canvas, layout.save, "Save", .primary, busy == null, same(hover, .{ .kind = .save }));
+        drawButton(canvas, layout.plus, "+", .primary, canScan(), same(hover, .{ .kind = .add_page }));
+    } else {
+        drawButton(canvas, layout.scan, "Scan", .primary, canScan(), same(hover, .{ .kind = .scan }));
+    }
+}
+
+fn drawPage(canvas: ui.Canvas, layout: Layout) void {
+    const preview_page = if (pages.items.len > 0) pages.items[page_index] else null;
+    if (busy == .scan and partial != null) {
+        canvas.drawImage(partial.?.preview, layout.page, partial.?.edge);
+    } else if (preview_page) |page| {
+        canvas.drawImage(page.preview, layout.page, reveal);
+    }
+    if (busy == .scan or reveal < 1 or preview_page == null) {
+        canvas.outline(layout.page, 0, Color.scan, 1.5);
+    }
+    if (busy == .scan or reveal < 1) {
+        const progress = if (busy == .scan) (if (partial != null) partial.?.edge else phase) else reveal;
+        const y = layout.page.y + layout.page.h * progress;
+        canvas.line(layout.page.x, y, layout.page.right(), y, Color.scan, 2);
+    }
+}
+
+fn drawNavigation(canvas: ui.Canvas, layout: Layout) void {
+    if (pages.items.len <= 1) return;
+    drawButton(canvas, layout.previous, "‹", .normal, busy == null and page_index > 0, same(hover, .{ .kind = .previous }));
+    var buffer: [40]u8 = undefined;
+    const label = std.fmt.bufPrint(&buffer, "{d} / {d}", .{ page_index + 1, pages.items.len }) catch "";
+    canvas.text(layout.page_label, label, .page, Color.text, .center, .middle);
+    drawButton(canvas, layout.next, "›", .normal, busy == null and page_index + 1 < pages.items.len, same(hover, .{ .kind = .next }));
+}
+
+fn drawToast(canvas: ui.Canvas, layout: Layout) void {
+    if (toast_len == 0) return;
+    const value = toast[0..toast_len];
+    const width = @min(layout.canvas.w - px(20), canvas.textWidth(value, .small) + px(24));
+    const area = rect(layout.canvas.x + (layout.canvas.w - width) / 2, layout.canvas.bottom() - px(38), width, px(26));
+    canvas.round(area, 12, Color.status);
+    canvas.outline(area, 12, Color.status_border, 1);
+    canvas.text(area.inset(px(12), 0), value, .small, Color.text, .center, .middle);
+}
+
+fn drawDropdown(canvas: ui.Canvas, layout: Layout) void {
+    const kind = open_dropdown orelse return;
+    const count = dropdownCount(kind);
+    if (count == 0) return;
+    canvas.round(layout.dropdown, 7, Color.field);
+    canvas.outline(layout.dropdown, 7, Color.field_border, 1);
+    var buffer: [40]u8 = undefined;
+    const selected_value: usize = switch (kind) {
+        .area => selected_area,
+        .color => selected_mode,
+        .dpi => selected_dpi,
+        else => 0,
+    };
+    for (0..count) |index| {
+        const item = dropdownItemRect(layout, index);
+        if (index == dropdown_hover or index == selected_value) canvas.round(item, 4, Color.selected);
+        const label = dropdownLabel(kind, index, &buffer);
+        canvas.text(item.inset(px(10), 0), label, .body, Color.text, .left, .middle);
+    }
+}
+
+fn drawScanners(canvas: ui.Canvas, layout: Layout) void {
+    canvas.round(rect(layout.dialog.x + px(3), layout.dialog.y + px(5), layout.dialog.w, layout.dialog.h), 10, 0x66000000);
+    canvas.round(layout.dialog, 10, Color.background);
+    canvas.outline(layout.dialog, 10, Color.line, 1);
+    canvas.text(layout.dialog_title, "Scanners", .dialog, Color.text, .left, .middle);
+    canvas.text(layout.dialog_close.inset(px(4), 0), "×", .body, Color.muted, .center, .middle);
+    canvas.text(rect(layout.dialog.x + px(20), layout.dialog.y + px(44), layout.dialog.w - px(40), px(24)), "Choose a scanner", .section, Color.text, .left, .middle);
+    canvas.text(rect(layout.dialog.x + px(20), layout.dialog.y + px(66), layout.dialog.w - px(40), px(20)), "Scanners on your network", .muted, Color.muted, .left, .middle);
+    canvas.round(layout.dialog_list, 8, Color.list);
+    canvas.outline(layout.dialog_list, 8, Color.list_border, 1);
+    canvas.clip(layout.dialog_list.inset(px(1), px(1)));
+    for (scanners.items, 0..) |scanner, index| {
+        const card = cardRect(layout, index);
+        if (card.bottom() < layout.dialog_list.y or card.y > layout.dialog_list.bottom()) continue;
+        const active = selected != null and selected.? == index;
+        const card_hover = hover.kind == .dialog_card and hover.index == index;
+        if (active or card_hover) {
+            canvas.round(card, 8, if (card_hover and !active) Color.card_hover else Color.selected);
+        }
+        canvas.text(rect(card.x + px(12), card.y + px(7), card.w - px(24), px(22)), scanner.name, .section, Color.text, .left, .middle);
+        canvas.text(rect(card.x + px(12), card.y + px(31), card.w - px(24), px(18)), scanner.address, .muted, Color.muted, .left, .middle);
+    }
+    canvas.unclip();
+
+    canvas.round(layout.dialog_input, 7, Color.field);
+    canvas.outline(layout.dialog_input, 7, if (manual_focus) Color.field_focus else if (hover.kind == .dialog_input) Color.field_hover else Color.field_border, 1);
+    canvas.clip(layout.dialog_input.inset(px(2), px(2)));
+    if (manual_len == 0 and !manual_focus) {
+        canvas.text(layout.dialog_input.inset(px(11), 0), "Scanner address, e.g. http://192.168.1.10:8080", .muted, Color.muted, .left, .middle);
+    } else {
+        const prefix = manual[0..manual_caret];
+        const caretx = layout.dialog_input.x + px(11) + canvas.textWidth(prefix, .body);
+        canvas.text(layout.dialog_input.inset(px(11), 0), manual[0..manual_len], .body, Color.text, .left, .middle);
+        if (manual_focus and (@as(u64, @intCast(c.GetTickCount64() / 500)) % 2 == 0)) {
+            canvas.line(caretx, layout.dialog_input.y + px(10), caretx, layout.dialog_input.bottom() - px(10), Color.text, 1);
+        }
+    }
+    canvas.unclip();
+    drawButton(canvas, layout.dialog_add, "Add", .normal, busy == null, same(hover, .{ .kind = .dialog_add }));
+
+    drawButton(canvas, layout.dialog_refresh, "Refresh", .normal, busy == null, same(hover, .{ .kind = .dialog_refresh }));
+    drawButton(canvas, layout.dialog_retry, "Retry settings", .normal, selected != null and busy == null and !loading, same(hover, .{ .kind = .dialog_retry }));
+    drawButton(canvas, layout.dialog_info, "Scanner info", .normal, caps_task != null, same(hover, .{ .kind = .dialog_info }));
+    drawButton(canvas, layout.dialog_details, "Details", .normal, true, same(hover, .{ .kind = .dialog_details }));
+}
+
+fn drawInfo(canvas: ui.Canvas, layout: Layout) void {
+    canvas.round(rect(layout.info_panel.x + px(3), layout.info_panel.y + px(5), layout.info_panel.w, layout.info_panel.h), 10, 0x66000000);
+    canvas.round(layout.info_panel, 10, Color.background);
+    canvas.outline(layout.info_panel, 10, Color.line, 1);
+    canvas.text(rect(layout.info_panel.x + px(20), layout.info_panel.y + px(14), layout.info_panel.w - px(40), px(30)), info_title_buf[0..info_title_len], .dialog, Color.text, .left, .middle);
+    canvas.round(layout.info_box, 8, Color.info);
+    canvas.outline(layout.info_box, 8, Color.list_border, 1);
+    canvas.clip(layout.info_box.inset(px(1), px(1)));
+    if (info.items.len == 0) {
+        canvas.text(layout.info_box.inset(px(12), px(8)), "No details yet.", .body, Color.muted, .left, .top);
+    } else {
+        const content = info.items;
+        const height = canvas.wrappedHeight(content, .body, layout.info_box.w - px(24));
+        info_max_scroll = @max(0, height + px(16) - layout.info_box.h);
+        if (info_scroll > info_max_scroll) info_scroll = info_max_scroll;
+        canvas.textWrapped(rect(layout.info_box.x + px(12), layout.info_box.y + px(8), layout.info_box.w - px(24), layout.info_box.h), content, .body, Color.text, info_scroll);
+    }
+    canvas.unclip();
+    drawButton(canvas, layout.info_close, "Close", .normal, true, same(hover, .{ .kind = .info_close }));
 }
 
 fn paint() void {
-    var context: c.PAINTSTRUCT = undefined;
-    const dc = c.BeginPaint(window, &context);
-    defer _ = c.EndPaint(window, &context);
-    _ = c.FillRect(dc, &context.rcPaint, c.GetSysColorBrush(c.COLOR_BTNFACE));
-    _ = c.FillRect(dc, &canvas, c.GetSysColorBrush(c.COLOR_WINDOW));
-    _ = c.FrameRect(dc, &canvas, c.GetSysColorBrush(c.COLOR_3DLIGHT));
-    const preview = if (busy == .scan) (if (partial) |p| p.preview else null) else if (pages.items.len > 0) pages.items[page_index].preview else null;
-    const w = canvas.right - canvas.left - 28;
-    const h = canvas.bottom - canvas.top - 28;
-    if (w <= 0 or h <= 0) return;
-    if (preview != null or busy == .scan) {
-        const width_f: f64 = @floatFromInt(if (preview) |p| p.width else scan_area.width);
-        const height_f: f64 = @floatFromInt(if (preview) |p| p.height else scan_area.height);
-        const scale = @min(@as(f64, @floatFromInt(w)) / width_f, @as(f64, @floatFromInt(h)) / height_f);
-        const width: i32 = @intFromFloat(@round(width_f * scale));
-        const height: i32 = @intFromFloat(@round(height_f * scale));
-        const x = canvas.left + @divTrunc(canvas.right - canvas.left - width, 2);
-        const y = canvas.top + @divTrunc(canvas.bottom - canvas.top - height, 2);
-        const edge = if (busy == .scan and partial != null) partial.?.edge else @as(f32, 1);
-        if (preview) |p| p.draw(dc, x, y, width, height, edge);
-        if (busy == .scan) {
-            var outline: c.RECT = .{ .left = x - 1, .top = y - 1, .right = x + width + 1, .bottom = y + height + 1 };
-            _ = c.FrameRect(dc, &outline, c.GetSysColorBrush(c.COLOR_3DSHADOW));
-            const line_y = if (partial != null)
-                y + @as(i32, @intFromFloat(@as(f32, @floatFromInt(height)) * edge))
-            else
-                y + @as(i32, @intCast((c.GetTickCount64() / 16) % @as(u64, @intCast(@max(1, height)))));
-            outline = .{ .left = x, .top = line_y, .right = x + width, .bottom = line_y + 2 };
-            _ = c.FillRect(dc, &outline, c.GetSysColorBrush(c.COLOR_HIGHLIGHT));
-        }
-    } else {
-        _ = c.SelectObject(dc, @ptrCast(font));
-        _ = c.SetBkMode(dc, c.TRANSPARENT);
-        var bounds = canvas;
-        const caption = if (caps_task != null and !loading) wide("Ready to scan") else wide("Select a scanner or enter its address");
-        _ = c.DrawTextW(dc, caption.ptr, @intCast(caption.len), &bounds, c.DT_CENTER | c.DT_VCENTER | c.DT_SINGLELINE);
-    }
+    var paint_struct: c.PAINTSTRUCT = undefined;
+    const dc = c.BeginPaint(window, &paint_struct);
+    defer _ = c.EndPaint(window, &paint_struct);
+    var client: c.RECT = undefined;
+    _ = c.GetClientRect(window, &client);
+    client_width = @max(1, client.right - client.left);
+    client_height = @max(1, client.bottom - client.top);
+
+    const memory = c.CreateCompatibleDC(dc);
+    if (memory == null) return;
+    defer _ = c.DeleteDC(memory);
+    const bitmap = c.CreateCompatibleBitmap(dc, client_width, client_height);
+    if (bitmap == null) return;
+    defer _ = c.DeleteObject(bitmap);
+    const previous = c.SelectObject(memory, bitmap);
+    defer _ = c.SelectObject(memory, previous);
+
+    const layout = makeLayout();
+    const canvas = ui.Canvas.begin(memory) orelse return;
+    defer canvas.end();
+    canvas.fill(rect(0, 0, @floatFromInt(client_width), @floatFromInt(client_height)), Color.background);
+    drawHeader(canvas, layout);
+    drawSidebar(canvas, layout);
+    drawPage(canvas, layout);
+    drawNavigation(canvas, layout);
+    drawToast(canvas, layout);
+    drawDropdown(canvas, layout);
+    if (overlay == .scanners) drawScanners(canvas, layout);
+    if (overlay == .info) drawInfo(canvas, layout);
+
+    _ = c.BitBlt(dc, 0, 0, client_width, client_height, memory, 0, 0, c.SRCCOPY);
 }
 
-fn detailsProc(hwnd: c.HWND, msg: u32, wparam: c.WPARAM, lparam: c.LPARAM) callconv(.winapi) c.LRESULT {
-    switch (msg) {
-        c.WM_CREATE => {
-            const args: *const c.CREATESTRUCTW = @ptrFromInt(@as(usize, @bitCast(lparam)));
-            const child = CreateWindowExW(c.WS_EX_CLIENTEDGE, wide("EDIT"), @ptrCast(@alignCast(args.lpCreateParams)), c.WS_CHILD | c.WS_VISIBLE | c.ES_MULTILINE | c.ES_READONLY | c.ES_AUTOVSCROLL | c.WS_VSCROLL, 0, 0, 0, 0, hwnd, 1, instance, null);
-            _ = c.SendMessageW(child, c.WM_SETFONT, @intFromPtr(font), 0);
-            _ = c.SendMessageW(child, c.EM_SETSEL, 0, 0);
-            return 0;
+fn automation(wparam: usize, lparam: c.LPARAM) c.LRESULT {
+    switch (wparam) {
+        0 => {
+            var state: usize = 0;
+            if (caps_task != null and !loading) state |= 1;
+            if (pages.items.len > 0) state |= 2;
+            if (pages.items.len > 1) state |= 4;
+            if (busy != null) state |= 8;
+            state |= mode_count << 8;
+            state |= page_index << 16;
+            return @intCast(state);
         },
-        c.WM_SIZE => {
-            const size: usize = @bitCast(lparam);
-            move(c.GetDlgItem(hwnd, 1), 0, 0, @intCast(size & 0xffff), @intCast((size >> 16) & 0xffff));
-            return 0;
+        1 => addManual() catch {},
+        2 => scan(false) catch {},
+        3 => scan(true) catch {},
+        4 => save() catch {},
+        5 => navigate(@as(isize, @intCast(page_index)) - 1),
+        6 => navigate(@as(isize, @intCast(page_index)) + 1),
+        7 => if (lparam >= 0 and lparam < area_count) {
+            selected_area = @intCast(lparam);
+            invalidate();
         },
-        else => return c.DefWindowProcW(hwnd, msg, wparam, lparam),
+        8 => if (lparam >= 0 and lparam < mode_count) {
+            selected_mode = @intCast(lparam);
+            selectResolution(300);
+            invalidate();
+        },
+        9 => if (lparam >= 0 and lparam < dpiItems().len) {
+            selected_dpi = @intCast(lparam);
+            invalidate();
+        },
+        10 => openScanners(),
+        11 => closeOverlay(),
+        12 => refresh(),
+        else => {},
     }
-}
-
-fn showDetails(title: [:0]const u16, content: []const u8) void {
-    const value = win.utf16(heap, content) catch return;
-    defer heap.free(value);
-    if (c.CreateWindowExW(c.WS_EX_TOOLWINDOW, wide("eScanDetails"), title.ptr, c.WS_OVERLAPPEDWINDOW | c.WS_VISIBLE, c.CW_USEDEFAULT, c.CW_USEDEFAULT, 720, 520, window, null, instance, value.ptr) == null) return;
-}
-
-fn command(id: Id, notification: usize) !void {
-    switch (id) {
-        .scanner => if (notification == c.CBN_SELCHANGE) {
-            if (choice(.scanner)) |index| try loadCaps(index);
-        },
-        .address, .area => {},
-        .dpi => if (notification == c.CBN_SELCHANGE) {
-            if (caps_task) |caps| {
-                const mode = modes[choice(.color) orelse return];
-                selected_dpi = caps.caps.resolutions[@backingInt(mode)].items[choice(.dpi) orelse return];
-            }
-        },
-        .color => if (notification == c.CBN_SELCHANGE) resolutions(selected_dpi),
-        .add => try addManual(),
-        .refresh => if (busy == null) refresh(),
-        .retry => if (selected) |index| try loadCaps(index),
-        .info => if (caps_task) |task| showDetails(wide("Scanner info"), if (task.xml.len > 0) task.xml else "Scanner capabilities unavailable."),
-        .details => showDetails(wide("Details"), log.items),
-        .scan => try scan(false),
-        .add_page => try scan(pages.items.len > 0),
-        .save => try save(),
-        .previous => if (page_index > 0 and busy == null) {
-            page_index -= 1;
-            sync();
-        },
-        .next => if (page_index + 1 < pages.items.len and busy == null) {
-            page_index += 1;
-            sync();
-        },
-    }
+    return 0;
 }
 
 fn procedure(hwnd: c.HWND, msg: u32, wparam: c.WPARAM, lparam: c.LPARAM) callconv(.winapi) c.LRESULT {
@@ -946,18 +1645,35 @@ fn procedure(hwnd: c.HWND, msg: u32, wparam: c.WPARAM, lparam: c.LPARAM) callcon
     switch (msg) {
         c.WM_CREATE => {
             window = hwnd;
-            createControls();
+            var client: c.RECT = undefined;
+            _ = c.GetClientRect(hwnd, &client);
+            client_width = @max(1, client.right - client.left);
+            client_height = @max(1, client.bottom - client.top);
+            dpi_scale = @as(f32, @floatFromInt(GetDpiForWindow(hwnd))) / 96;
+            ui.init(dpi_scale);
             discovery.start(hwnd);
+            setToast("Looking for scanners...", false);
             return 0;
         },
         c.WM_GETMINMAXINFO => {
             const limits: *c.MINMAXINFO = @ptrFromInt(@as(usize, @bitCast(lparam)));
-            limits.ptMinTrackSize = .{ .x = 655, .y = 500 };
+            limits.ptMinTrackSize = .{ .x = @intFromFloat(px(880)), .y = @intFromFloat(px(600)) };
             return 0;
         },
         c.WM_SIZE => {
-            const size: usize = @bitCast(lparam);
-            if (wparam != c.SIZE_MINIMIZED) layout(@intCast(size & 0xffff), @intCast((size >> 16) & 0xffff));
+            var client: c.RECT = undefined;
+            _ = c.GetClientRect(hwnd, &client);
+            client_width = @max(1, client.right - client.left);
+            client_height = @max(1, client.bottom - client.top);
+            invalidate();
+            return 0;
+        },
+        wm_dpichanged => {
+            dpi_scale = @as(f32, @floatFromInt(wparam & 0xffff)) / 96;
+            ui.init(dpi_scale);
+            const suggested: *c.RECT = @ptrFromInt(@as(usize, @bitCast(lparam)));
+            _ = c.SetWindowPos(hwnd, null, suggested.left, suggested.top, suggested.right - suggested.left, suggested.bottom - suggested.top, c.SWP_NOZORDER | c.SWP_NOACTIVATE);
+            invalidate();
             return 0;
         },
         c.WM_PAINT => {
@@ -965,20 +1681,147 @@ fn procedure(hwnd: c.HWND, msg: u32, wparam: c.WPARAM, lparam: c.LPARAM) callcon
             return 0;
         },
         c.WM_ERASEBKGND => return 1,
-        c.WM_TIMER => {
-            if (busy == .scan and partial == null) _ = c.InvalidateRect(hwnd, &canvas, 0);
+        c.WM_MOUSEMOVE => {
+            if (!tracking_mouse) {
+                var track = std.mem.zeroes(c.TRACKMOUSEEVENT);
+                track.cbSize = @sizeOf(c.TRACKMOUSEEVENT);
+                track.dwFlags = 2;
+                track.hwndTrack = hwnd;
+                tracking_mouse = c.TrackMouseEvent(&track) != 0;
+            }
+            const point = mousePoint(lparam);
+            setHover(targetAt(point));
+            if (open_dropdown != null) {
+                const target = targetAt(point);
+                if (target.is(.drop_item) and dropdown_hover != target.index) {
+                    dropdown_hover = target.index;
+                    invalidate();
+                }
+            }
             return 0;
         },
-        c.WM_COMMAND => {
-            const value: u16 = @truncate(wparam);
-            if (value >= @backingInt(Id.scanner) and value <= @backingInt(Id.next)) {
-                command(@fromBackingInt(@intCast(value)), (wparam >> 16) & 0xffff) catch |err| {
-                    record(@errorName(err));
-                    _ = message(wide("eScan"), @errorName(err), c.MB_ICONWARNING);
-                };
+        wm_mouseleave => {
+            tracking_mouse = false;
+            setHover(.{});
+            return 0;
+        },
+        c.WM_SETCURSOR => {
+            if ((lparam & 0xffff) == 1) {
+                var point: c.POINT = undefined;
+                if (c.GetCursorPos(&point) != 0 and c.ScreenToClient(hwnd, &point) != 0) {
+                    updateCursor(targetAt(point));
+                    return 1;
+                }
+            }
+            return c.DefWindowProcW(hwnd, msg, wparam, lparam);
+        },
+        c.WM_LBUTTONDOWN => {
+            onDown(mousePoint(lparam));
+            return 0;
+        },
+        c.WM_LBUTTONUP => {
+            onUp(mousePoint(lparam));
+            return 0;
+        },
+        c.WM_MOUSEWHEEL => {
+            const delta: i16 = @bitCast(@as(u16, @truncate(wparam >> 16)));
+            var point: c.POINT = undefined;
+            if (c.GetCursorPos(&point) != 0) _ = c.ScreenToClient(hwnd, &point);
+            onWheel(delta, point);
+            return 0;
+        },
+        c.WM_CHAR => {
+            handleChar(@intCast(wparam));
+            return 0;
+        },
+        c.WM_KEYDOWN => {
+            const key: u32 = @intCast(wparam);
+            const control = c.GetKeyState(c.VK_CONTROL) < 0;
+            if (key == c.VK_ESCAPE) {
+                if (overlay != .none) {
+                    closeOverlay();
+                } else if (open_dropdown != null) {
+                    open_dropdown = null;
+                    invalidate();
+                } else if (manual_focus) {
+                    manual_focus = false;
+                    invalidate();
+                }
                 return 0;
             }
+            if (overlay == .scanners and manual_focus) {
+                switch (key) {
+                    c.VK_LEFT => {
+                        if (manual_caret > 0) {
+                            manual_caret -= 1;
+                            while (manual_caret > 0 and (manual[manual_caret] & 0xc0) == 0x80) manual_caret -= 1;
+                            invalidate();
+                        }
+                        return 0;
+                    },
+                    c.VK_RIGHT => {
+                        if (manual_caret < manual_len) {
+                            manual_caret += 1;
+                            while (manual_caret < manual_len and (manual[manual_caret] & 0xc0) == 0x80) manual_caret += 1;
+                            invalidate();
+                        }
+                        return 0;
+                    },
+                    c.VK_HOME => {
+                        manual_caret = 0;
+                        invalidate();
+                        return 0;
+                    },
+                    c.VK_END => {
+                        manual_caret = manual_len;
+                        invalidate();
+                        return 0;
+                    },
+                    c.VK_DELETE => {
+                        if (manual_caret < manual_len) {
+                            var end = manual_caret + 1;
+                            while (end < manual_len and (manual[end] & 0xc0) == 0x80) end += 1;
+                            std.mem.copyForwards(u8, manual[manual_caret .. manual_len - (end - manual_caret)], manual[end..manual_len]);
+                            manual_len -= end - manual_caret;
+                            invalidate();
+                        }
+                        return 0;
+                    },
+                    else => {},
+                }
+                if (control and key == 'V') {
+                    pasteClipboard();
+                    return 0;
+                }
+            }
+            if (control and (key == c.VK_RETURN or key == 'S')) {
+                if (key == 'S') {
+                    save() catch |err| record(@errorName(err));
+                } else if (pages.items.len == 0) {
+                    scan(false) catch |err| record(@errorName(err));
+                } else {
+                    scan(true) catch |err| record(@errorName(err));
+                }
+                return 0;
+            }
+            return 0;
         },
+        c.WM_TIMER => {
+            if (wparam == 1) tick();
+            return 0;
+        },
+        wm_copydata => {
+            const data: *CopyData = @ptrFromInt(@as(usize, @bitCast(lparam)));
+            const count = @min(@as(usize, data.count), manual.len);
+            @memcpy(manual[0..count], data.pointer[0..count]);
+            manual_len = count;
+            manual_caret = count;
+            manual_focus = true;
+            ensureTimer();
+            invalidate();
+            return 1;
+        },
+        automation_message => return automation(wparam, lparam),
         discovery.found_message => {
             const found: *discovery.Found = @ptrFromInt(@as(usize, @bitCast(lparam)));
             defer found.destroy();
@@ -992,7 +1835,7 @@ fn procedure(hwnd: c.HWND, msg: u32, wparam: c.WPARAM, lparam: c.LPARAM) callcon
         progress_message => {
             if (busy == .scan) {
                 const bytes: [*]const u8 = @ptrFromInt(@as(usize, @bitCast(lparam)));
-                status(bytes[0..wparam]);
+                setToast(bytes[0..wparam], false);
                 record(bytes[0..wparam]);
             }
             return 0;
@@ -1002,7 +1845,7 @@ fn procedure(hwnd: c.HWND, msg: u32, wparam: c.WPARAM, lparam: c.LPARAM) callcon
             clearPartial();
             if (busy == .scan) {
                 partial = preview;
-                _ = c.InvalidateRect(hwnd, &canvas, 0);
+                invalidate();
             } else {
                 preview.preview.close();
                 heap.destroy(preview);
@@ -1015,6 +1858,7 @@ fn procedure(hwnd: c.HWND, msg: u32, wparam: c.WPARAM, lparam: c.LPARAM) callcon
             return 0;
         },
         c.WM_DESTROY => {
+            ui.deinit();
             c.PostQuitMessage(0);
             return 0;
         },
@@ -1024,6 +1868,8 @@ fn procedure(hwnd: c.HWND, msg: u32, wparam: c.WPARAM, lparam: c.LPARAM) callcon
 }
 
 pub fn main() void {
+    _ = SetProcessDpiAwareness(2);
+    _ = SetProcessDPIAware();
     image.startup() catch {
         _ = c.MessageBoxW(null, wide("Could not initialize Windows imaging."), wide("eScan"), c.MB_ICONERROR);
         return;
@@ -1033,6 +1879,7 @@ pub fn main() void {
     _ = c.InitCommonControlsEx(@constCast(&icc));
     var ws: c.WSADATA = undefined;
     _ = c.WSAStartup(0x0202, &ws);
+    dpi_scale = @as(f32, @floatFromInt(GetDpiForSystem())) / 96;
     var wc = std.mem.zeroes(c.WNDCLASSW);
     wc.lpfnWndProc = procedure;
     wc.hInstance = instance;
@@ -1040,27 +1887,15 @@ pub fn main() void {
     wc.hIcon = c.LoadIconW(null, @ptrFromInt(32512));
     wc.lpszClassName = wide("eScanWindow");
     if (c.RegisterClassW(&wc) == 0) return;
-    wc.lpfnWndProc = detailsProc;
-    wc.lpszClassName = wide("eScanDetails");
-    _ = c.RegisterClassW(&wc);
-    const hwnd = c.CreateWindowExW(0, wide("eScanWindow"), wide("eScan"), c.WS_OVERLAPPEDWINDOW | c.WS_CLIPCHILDREN, c.CW_USEDEFAULT, c.CW_USEDEFAULT, 975, 730, null, null, instance, null) orelse return;
+
+    const style = c.WS_OVERLAPPEDWINDOW | c.WS_CLIPCHILDREN;
+    var bounds = c.RECT{ .left = 0, .top = 0, .right = @intFromFloat(px(1080)), .bottom = @intFromFloat(px(720)) };
+    _ = AdjustWindowRectExForDpi(&bounds, style, 0, 0, @intFromFloat(dpi_scale * 96));
+    const hwnd = c.CreateWindowExW(0, wide("eScanWindow"), wide(app_title), style, c.CW_USEDEFAULT, c.CW_USEDEFAULT, bounds.right - bounds.left, bounds.bottom - bounds.top, null, null, instance, null) orelse return;
     _ = c.ShowWindow(hwnd, c.SW_SHOW);
     _ = c.UpdateWindow(hwnd);
     var msg: c.MSG = undefined;
     while (c.GetMessageW(&msg, null, 0, 0) > 0) {
-        if (msg.message == c.WM_KEYDOWN and (msg.hwnd == hwnd or c.IsChild(hwnd, msg.hwnd) != 0)) {
-            const control = c.GetKeyState(c.VK_CONTROL) < 0;
-            const key = msg.wParam;
-            if (control and (key == c.VK_RETURN or key == 'S')) {
-                const action: Id = if (key == 'S') .save else if (pages.items.len == 0) .scan else .add_page;
-                _ = c.SendMessageW(hwnd, c.WM_COMMAND, @backingInt(action), 0);
-                continue;
-            }
-            if (!control and key == c.VK_RETURN and msg.hwnd == ctrl(.address)) {
-                _ = c.SendMessageW(hwnd, c.WM_COMMAND, @backingInt(Id.add), 0);
-                continue;
-            }
-        }
         if (c.IsDialogMessageW(hwnd, &msg) != 0) continue;
         _ = c.TranslateMessage(&msg);
         _ = c.DispatchMessageW(&msg);

@@ -18,6 +18,16 @@ public static class Ui {
     [DllImport("user32")] public static extern bool IsWindowEnabled(IntPtr hwnd);
     [DllImport("user32")] public static extern bool SetForegroundWindow(IntPtr hwnd);
     [DllImport("user32", CharSet=CharSet.Unicode)] private static extern int GetClassName(IntPtr hwnd, StringBuilder text, int max);
+    public struct COPYDATASTRUCT { public IntPtr dwData; public uint cbData; public IntPtr lpData; }
+    [DllImport("user32", EntryPoint="SendMessageW", CharSet=CharSet.Unicode)] public static extern IntPtr SendMessage(IntPtr hwnd, int msg, IntPtr w, ref COPYDATASTRUCT l);
+    public static void SendCopyData(IntPtr hwnd, string text) {
+        byte[] bytes = Encoding.UTF8.GetBytes(text);
+        IntPtr mem = Marshal.AllocHGlobal(bytes.Length);
+        Marshal.Copy(bytes, 0, mem, bytes.Length);
+        var cds = new COPYDATASTRUCT { dwData = IntPtr.Zero, cbData = (uint)bytes.Length, lpData = mem };
+        SendMessage(hwnd, 0x4a, IntPtr.Zero, ref cds);
+        Marshal.FreeHGlobal(mem);
+    }
     public static string Text(IntPtr hwnd) {
         var text = new StringBuilder(1024);
         if (SendMessage(hwnd, 14, IntPtr.Zero, IntPtr.Zero).ToInt64() > 0)
@@ -33,7 +43,7 @@ public static class Ui {
             if (found != pid) return true;
             var title = new StringBuilder(256);
             GetWindowText(hwnd, title, title.Capacity);
-            if (title.ToString() != name) return true;
+            if (!title.ToString().StartsWith(name)) return true;
             result = hwnd;
             return false;
         }, IntPtr.Zero);
@@ -131,14 +141,19 @@ $job = Start-Job -ArgumentList $work,$port -ScriptBlock {
     } finally { $listener.Close() }
 }
 
-function Click([int]$Control) {
-    if (![Ui]::IsWindowEnabled([Ui]::GetDlgItem($main, $Control))) { throw "Control $Control is disabled" }
-    [void][Ui]::PostMessage($main, 0x111, [IntPtr]$Control, [IntPtr]::Zero)
+$AUTOMATION = 0x8014
+function Get-State {
+    [Ui]::SendMessage($main, $AUTOMATION, [IntPtr]::Zero, [IntPtr]::Zero).ToInt32()
 }
+function Invoke-Automation([int]$Cmd, [int]$Arg = 0) {
+    [void][Ui]::PostMessage($main, $AUTOMATION, [IntPtr]$Cmd, [IntPtr]$Arg)
+}
+function Test-Flag([int]$Flag) { ((Get-State) -band $Flag) -ne 0 }
+function Wait-Ready { Wait-Until { !(Test-Flag 8) } 'idle' | Out-Null }
 
 function Save-Test([string]$Name, [int]$Format = 0, [string]$Expected = $Name) {
     Write-Host "Saving $Name"
-    Click 112
+    Invoke-Automation 4
     $dialog = Wait-Until { [Ui]::Window($proc.Id, 'Save document').ToInt64() } 'Save document dialog'
     $dialog = [IntPtr]$dialog
     $edit = Wait-Until {
@@ -171,7 +186,7 @@ function Save-Test([string]$Name, [int]$Format = 0, [string]$Expected = $Name) {
     [void][Ui]::SendMessage($edit, 0xC, [IntPtr]::Zero, (Join-Path $work $Name))
     [void][Ui]::PostMessage($dialog, 0x111, [IntPtr]1, [Ui]::GetDlgItem($dialog, 1))
     $path = Join-Path $work $Expected
-    Wait-Until { (Test-Path -LiteralPath $path) -and [Ui]::IsWindowEnabled([Ui]::GetDlgItem($main, 112)) } "saved $Expected" | Out-Null
+    Wait-Until { (Test-Path -LiteralPath $path) -and !(Test-Flag 8) } "saved $Expected" | Out-Null
     return Get-Item -LiteralPath $path
 }
 
@@ -180,31 +195,32 @@ try {
     Wait-Until { Test-Path -LiteralPath (Join-Path $work 'ready') } 'mock scanner' | Out-Null
     $proc = Start-Process -FilePath (Resolve-Path (Join-Path $PSScriptRoot '../dist/eScan-zig.exe')) -PassThru
     $main = [IntPtr](Wait-Until { [Ui]::Window($proc.Id, 'eScan').ToInt64() } 'native eScan window')
-    [void][Ui]::SendMessage([Ui]::GetDlgItem($main, 101), 0xC, [IntPtr]::Zero, "http://127.0.0.1:$port")
-    Click 102
-    Wait-Until { [Ui]::IsWindowEnabled([Ui]::GetDlgItem($main, 110)) } 'capability controls' | Out-Null
-    Click 110
-    Wait-Until { [Ui]::IsWindowEnabled([Ui]::GetDlgItem($main, 111)) } 'first scan and preview' | Out-Null
+    [Ui]::SendCopyData($main, "http://127.0.0.1:$port")
+    Invoke-Automation 1
+    Wait-Until { Test-Flag 1 } 'capability controls' | Out-Null
+    Wait-Ready
+    Invoke-Automation 2
+    Wait-Until { Test-Flag 2 } 'first scan and preview' | Out-Null
+    Wait-Ready
     Write-Host 'First scan complete'
-    Click 111
-    Wait-Until { [Ui]::IsWindowEnabled([Ui]::GetDlgItem($main, 113)) } 'second scan and navigation' | Out-Null
+    Invoke-Automation 3
+    Wait-Until { Test-Flag 4 } 'second scan and navigation' | Out-Null
+    Wait-Ready
     Write-Host 'Second scan complete'
-    Click 113
-    Wait-Until { [Ui]::IsWindowEnabled([Ui]::GetDlgItem($main, 114)) } 'previous page' | Out-Null
-    Click 114
+    Invoke-Automation 5
     Save-Test 'merged.pdf'
     Save-Test 'export.png' 0 'export-002.png'
     Save-Test 'export.jpg' 0 'export-002.jpg'
-    Click 110
-    Wait-Until { [Ui]::IsWindowEnabled([Ui]::GetDlgItem($main, 111)) -and ![Ui]::IsWindowEnabled([Ui]::GetDlgItem($main, 113)) } 'PDF scan and rendered preview' | Out-Null
+    Invoke-Automation 2
+    Wait-Until { (Test-Flag 1) -and !(Test-Flag 4) } 'PDF scan and rendered preview' | Out-Null
+    Wait-Ready
     Save-Test 'source.pdf'
     if ((Get-FileHash (Join-Path $work 'merged.pdf')).Hash -ne (Get-FileHash (Join-Path $work 'source.pdf')).Hash) { throw 'Single PDF source was modified' }
     Save-Test 'pdf.png' 0 'pdf-002.png'
-    $combo = [Ui]::GetDlgItem($main, 108)
-    [void][Ui]::SendMessage($combo, 0x14E, [IntPtr]2, [IntPtr]::Zero)
-    [void][Ui]::SendMessage($main, 0x111, [IntPtr]0x1006C, $combo)
-    Click 110
-    Wait-Until { @(Get-Content (Join-Path $work 'requests.log') | Where-Object {$_ -match '/4/NextDocument'}).Count -ge 1 -and [Ui]::IsWindowEnabled([Ui]::GetDlgItem($main, 111)) } 'black and white scan' | Out-Null
+    Invoke-Automation 8 2
+    Invoke-Automation 2
+    Wait-Until { @(Get-Content (Join-Path $work 'requests.log') | Where-Object {$_ -match '/4/NextDocument'}).Count -ge 1 -and !(Test-Flag 8) } 'black and white scan' | Out-Null
+    Wait-Ready
     $mono = Save-Test 'mono.png'
     $bytes = [IO.File]::ReadAllBytes($mono.FullName)
     if ($bytes[24] -ne 1 -or $bytes[25] -ne 0) { throw 'Expected 1-bit grayscale PNG' }
