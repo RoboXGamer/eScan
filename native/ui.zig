@@ -26,6 +26,7 @@ extern "gdiplus" fn GdipSetClipRect(*Graphics, f32, f32, f32, f32, i32) callconv
 extern "gdiplus" fn GdipResetClip(*Graphics) callconv(.winapi) GpStatus;
 extern "gdiplus" fn GdipCreateSolidFill(u32, *?*Brush) callconv(.winapi) GpStatus;
 extern "gdiplus" fn GdipDeleteBrush(*Brush) callconv(.winapi) GpStatus;
+extern "gdiplus" fn GdipSetSolidFillColor(*Brush, u32) callconv(.winapi) GpStatus;
 extern "gdiplus" fn GdipFillRectangle(*Graphics, *Brush, f32, f32, f32, f32) callconv(.winapi) GpStatus;
 extern "gdiplus" fn GdipFillPath(*Graphics, *Brush, *Path) callconv(.winapi) GpStatus;
 extern "gdiplus" fn GdipDrawPath(*Graphics, *Pen, *Path) callconv(.winapi) GpStatus;
@@ -34,6 +35,8 @@ extern "gdiplus" fn GdipDrawRectangle(*Graphics, *Pen, f32, f32, f32, f32) callc
 extern "gdiplus" fn GdipCreatePen1(u32, f32, i32, *?*Pen) callconv(.winapi) GpStatus;
 extern "gdiplus" fn GdipDeletePen(*Pen) callconv(.winapi) GpStatus;
 extern "gdiplus" fn GdipSetPenLineJoin(*Pen, i32) callconv(.winapi) GpStatus;
+extern "gdiplus" fn GdipSetPenColor(*Pen, u32) callconv(.winapi) GpStatus;
+extern "gdiplus" fn GdipSetPenWidth(*Pen, f32) callconv(.winapi) GpStatus;
 extern "gdiplus" fn GdipCreatePath(i32, *?*Path) callconv(.winapi) GpStatus;
 extern "gdiplus" fn GdipDeletePath(*Path) callconv(.winapi) GpStatus;
 extern "gdiplus" fn GdipAddPathArc(*Path, f32, f32, f32, f32, f32, f32) callconv(.winapi) GpStatus;
@@ -79,6 +82,9 @@ var scale: f32 = 1;
 var fonts: [9]?*Font = @splat(null);
 var formats: [3][3]?*StringFormat = @splat(@splat(null));
 var wrap_format: ?*StringFormat = null;
+var brush: ?*Brush = null;
+var pen: ?*Pen = null;
+var scratch: std.heap.ArenaAllocator = .init(heap);
 const no_wrap: u32 = 0x1000;
 
 pub fn init(value: f32) void {
@@ -107,6 +113,11 @@ pub fn init(value: f32) void {
             format.* = value_format;
         }
     }
+    if (brush == null) _ = GdipCreateSolidFill(0, &brush);
+    if (pen == null) {
+        _ = GdipCreatePen1(0, 1, 2, &pen);
+        _ = GdipSetPenLineJoin(pen.?, 2);
+    }
     var wrapped: ?*StringFormat = null;
     if (GdipCreateStringFormat(0, 0, &wrapped) == 0) {
         _ = GdipSetStringFormatAlign(wrapped.?, 0);
@@ -129,6 +140,10 @@ pub fn deinit() void {
     }
     if (wrap_format) |value| _ = GdipDeleteStringFormat(value);
     wrap_format = null;
+    if (brush) |value| _ = GdipDeleteBrush(value);
+    brush = null;
+    if (pen) |value| _ = GdipDeletePen(value);
+    pen = null;
 }
 
 pub const Canvas = struct {
@@ -148,6 +163,7 @@ pub const Canvas = struct {
 
     pub fn end(self: Canvas) void {
         _ = GdipDeleteGraphics(self.graphics);
+        _ = scratch.reset(.retain_capacity);
     }
 
     pub fn clear(self: Canvas, color: u32) void {
@@ -162,24 +178,18 @@ pub const Canvas = struct {
         if (radius <= 0.5) return self.fill(rect, color);
         const path = roundedPath(rect, radius * scale) orelse return;
         defer _ = GdipDeletePath(path);
-        var brush: ?*Brush = null;
-        if (GdipCreateSolidFill(color, &brush) != 0) return;
-        defer _ = GdipDeleteBrush(brush.?);
-        _ = GdipFillPath(self.graphics, brush.?, path);
+        _ = GdipFillPath(self.graphics, setBrush(color) orelse return, path);
     }
 
     pub fn outline(self: Canvas, rect: Rect, radius: f32, color: u32, width: f32) void {
-        var pen: ?*Pen = null;
-        if (GdipCreatePen1(color, width * scale, 2, &pen) != 0) return;
-        defer _ = GdipDeletePen(pen.?);
+        const value = setPen(color, width) orelse return;
         if (radius <= 0.5) {
-            _ = GdipDrawRectangle(self.graphics, pen.?, rect.x, rect.y, rect.w, rect.h);
+            _ = GdipDrawRectangle(self.graphics, value, rect.x, rect.y, rect.w, rect.h);
             return;
         }
         const path = roundedPath(rect, radius * scale) orelse return;
         defer _ = GdipDeletePath(path);
-        _ = GdipSetPenLineJoin(pen.?, 2);
-        _ = GdipDrawPath(self.graphics, pen.?, path);
+        _ = GdipDrawPath(self.graphics, value, path);
     }
 
     pub fn border(self: Canvas, rect: Rect, color: u32, width: f32) void {
@@ -187,10 +197,7 @@ pub const Canvas = struct {
     }
 
     pub fn line(self: Canvas, x1: f32, y1: f32, x2: f32, y2: f32, color: u32, width: f32) void {
-        var pen: ?*Pen = null;
-        if (GdipCreatePen1(color, width * scale, 2, &pen) != 0) return;
-        defer _ = GdipDeletePen(pen.?);
-        _ = GdipDrawLine(self.graphics, pen.?, x1, y1, x2, y2);
+        _ = GdipDrawLine(self.graphics, setPen(color, width) orelse return, x1, y1, x2, y2);
     }
 
     pub fn clip(self: Canvas, rect: Rect) void {
@@ -205,20 +212,17 @@ pub const Canvas = struct {
         if (value.len == 0) return;
         const font = fonts[@backingInt(style)] orelse return;
         const format = formats[@backingInt(horizontal)][@backingInt(vertical)] orelse return;
-        const encoded = win.utf16(heap, value) catch return;
-        defer heap.free(encoded);
-        var brush: ?*Brush = null;
-        if (GdipCreateSolidFill(color, &brush) != 0) return;
-        defer _ = GdipDeleteBrush(brush.?);
+        const encoded = win.utf16(scratch.allocator(), value) catch return;
+
         const area = RectF{ .x = rect.x, .y = rect.y, .w = @max(rect.w, 1), .h = @max(rect.h, 1) };
-        _ = GdipDrawString(self.graphics, encoded.ptr, @intCast(encoded.len), font, &area, format, brush.?);
+        _ = GdipDrawString(self.graphics, encoded.ptr, @intCast(encoded.len), font, &area, format, setBrush(color) orelse return);
     }
 
     pub fn textWidth(self: Canvas, value: []const u8, style: Style) f32 {
         const font = fonts[@backingInt(style)] orelse return 0;
         const format = formats[0][1] orelse return 0;
-        const encoded = win.utf16(heap, value) catch return 0;
-        defer heap.free(encoded);
+        const encoded = win.utf16(scratch.allocator(), value) catch return 0;
+
         const bounds = RectF{ .x = 0, .y = 0, .w = 10000 * scale, .h = 1000 * scale };
         var measured: RectF = undefined;
         if (GdipMeasureString(self.graphics, encoded.ptr, @intCast(encoded.len), font, &bounds, format, &measured, null, null) != 0) return 0;
@@ -228,8 +232,8 @@ pub const Canvas = struct {
     pub fn wrappedHeight(self: Canvas, value: []const u8, style: Style, width: f32) f32 {
         const font = fonts[@backingInt(style)] orelse return 0;
         const format = wrap_format orelse return 0;
-        const encoded = win.utf16(heap, value) catch return 0;
-        defer heap.free(encoded);
+        const encoded = win.utf16(scratch.allocator(), value) catch return 0;
+
         const bounds = RectF{ .x = 0, .y = 0, .w = @max(width, 1), .h = 100000 * scale };
         var measured: RectF = undefined;
         if (GdipMeasureString(self.graphics, encoded.ptr, @intCast(encoded.len), font, &bounds, format, &measured, null, null) != 0) return 0;
@@ -240,13 +244,10 @@ pub const Canvas = struct {
         if (value.len == 0) return;
         const font = fonts[@backingInt(style)] orelse return;
         const format = wrap_format orelse return;
-        const encoded = win.utf16(heap, value) catch return;
-        defer heap.free(encoded);
-        var brush: ?*Brush = null;
-        if (GdipCreateSolidFill(color, &brush) != 0) return;
-        defer _ = GdipDeleteBrush(brush.?);
+        const encoded = win.utf16(scratch.allocator(), value) catch return;
+
         const area = RectF{ .x = rect.x, .y = rect.y - offset, .w = @max(rect.w, 1), .h = 100000 * scale };
-        _ = GdipDrawString(self.graphics, encoded.ptr, @intCast(encoded.len), font, &area, format, brush.?);
+        _ = GdipDrawString(self.graphics, encoded.ptr, @intCast(encoded.len), font, &area, format, setBrush(color) orelse return);
     }
 
     pub fn drawImage(self: Canvas, value: Image, rect: Rect, edge: f32) void {
@@ -255,10 +256,20 @@ pub const Canvas = struct {
 };
 
 fn fillRect(graphics: *Graphics, rect: Rect, color: u32) void {
-    var brush: ?*Brush = null;
-    if (GdipCreateSolidFill(color, &brush) != 0) return;
-    defer _ = GdipDeleteBrush(brush.?);
-    _ = GdipFillRectangle(graphics, brush.?, rect.x, rect.y, rect.w, rect.h);
+    _ = GdipFillRectangle(graphics, setBrush(color) orelse return, rect.x, rect.y, rect.w, rect.h);
+}
+
+fn setBrush(color: u32) ?*Brush {
+    const value = brush orelse return null;
+    _ = GdipSetSolidFillColor(value, color);
+    return value;
+}
+
+fn setPen(color: u32, width: f32) ?*Pen {
+    const value = pen orelse return null;
+    _ = GdipSetPenColor(value, color);
+    _ = GdipSetPenWidth(value, width * scale);
+    return value;
 }
 
 fn roundedPath(rect: Rect, radius: f32) ?*Path {

@@ -1567,6 +1567,42 @@ fn drawInfo(canvas: ui.Canvas, layout: Layout) void {
     drawButton(canvas, layout.info_close, "Close", .normal, true, same(hover, .{ .kind = .info_close }));
 }
 
+var back_dc: c.HDC = null;
+var back_bmp: c.HBITMAP = null;
+var back_old: c.HGDIOBJ = null;
+var back_w: i32 = 0;
+var back_h: i32 = 0;
+
+fn ensureBackBuffer(dc: c.HDC, width: i32, height: i32) bool {
+    if (back_dc != null and back_bmp != null and back_w == width and back_h == height) return true;
+    releaseBackBuffer();
+    const memory = c.CreateCompatibleDC(dc);
+    if (memory == null) return false;
+    const bitmap = c.CreateCompatibleBitmap(dc, width, height) orelse {
+        _ = c.DeleteDC(memory);
+        return false;
+    };
+    back_dc = memory;
+    back_bmp = bitmap;
+    back_old = c.SelectObject(memory, bitmap);
+    back_w = width;
+    back_h = height;
+    return true;
+}
+
+fn releaseBackBuffer() void {
+    if (back_dc) |memory| {
+        if (back_old != null) _ = c.SelectObject(memory, back_old);
+        if (back_bmp) |bitmap| _ = c.DeleteObject(bitmap);
+        _ = c.DeleteDC(memory);
+    }
+    back_dc = null;
+    back_bmp = null;
+    back_old = null;
+    back_w = 0;
+    back_h = 0;
+}
+
 fn paint() void {
     var paint_struct: c.PAINTSTRUCT = undefined;
     const dc = c.BeginPaint(window, &paint_struct);
@@ -1576,14 +1612,8 @@ fn paint() void {
     client_width = @max(1, client.right - client.left);
     client_height = @max(1, client.bottom - client.top);
 
-    const memory = c.CreateCompatibleDC(dc);
-    if (memory == null) return;
-    defer _ = c.DeleteDC(memory);
-    const bitmap = c.CreateCompatibleBitmap(dc, client_width, client_height);
-    if (bitmap == null) return;
-    defer _ = c.DeleteObject(bitmap);
-    const previous = c.SelectObject(memory, bitmap);
-    defer _ = c.SelectObject(memory, previous);
+    if (!ensureBackBuffer(dc, client_width, client_height)) return;
+    const memory = back_dc.?;
 
     const layout = makeLayout();
     const canvas = ui.Canvas.begin(memory) orelse return;
@@ -1858,6 +1888,7 @@ fn procedure(hwnd: c.HWND, msg: u32, wparam: c.WPARAM, lparam: c.LPARAM) callcon
             return 0;
         },
         c.WM_DESTROY => {
+            releaseBackBuffer();
             ui.deinit();
             c.PostQuitMessage(0);
             return 0;

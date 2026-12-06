@@ -15,7 +15,7 @@ try {
     }
     $zigArgs = @(
         'build-exe', '-target', 'x86_64-windows-gnu',
-        '-O', 'ReleaseSmall', '-fstrip', '--subsystem', 'windows',
+        '-O', 'ReleaseSmall', '-fstrip', '-flto', '--build-id=none', '--subsystem', 'windows',
         '-lkernel32', '-luser32', '-lgdi32', '-lcomctl32', '-lcomdlg32', '-lwinhttp',
         '-ldnsapi', '-lws2_32', '-lshlwapi', '-lshcore', '-lgdiplus',
         '-lapi-ms-win-core-winrt-l1-1-0', '-lapi-ms-win-core-winrt-string-l1-1-0',
